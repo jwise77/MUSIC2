@@ -14,6 +14,7 @@ Current MUSIC key features include:
 - Supports output for RAMSES, ENZO, Arepo, Swift, Gadget-2/3, ART, Pkdgrav/Gasoline, NyX, and GAMER-2 via plugins. New codes can be added.
 - Support for first (1LPT) and second order (2LPT) Lagrangian perturbation theory.
 - Full integration of the [PANPHASIA](https://arxiv.org/abs/1306.5968) hierarchical Gaussian random fields
+- Linear and quadratic **genetic modifications** (overdensity, potential, bulk velocity, angular momentum, and high-pass filtered variance) on unigrid and multi-level zoom ICs (see [docs/genetic_modifications.md](docs/genetic_modifications.md))
 - Pluggable transfer functions, currently CAMB, Eisenstein&Hu, BBKS, Warm Dark Matter variants. Distinct baryon+CDM fields.
 - Minimum bounding ellipsoid and convex hull shaped high-res regions supported with most codes, supports refinement mask generation for RAMSES.
 - Parallelized with OpenMP
@@ -43,6 +44,11 @@ There is an example parameter file 'example.conf' in the main directory. Possibl
 ```
   ./MUSIC ../ics_example.conf
 ```
+
+## Genetic Modifications
+MUSIC2 supports `genetIC`-style **genetic modifications** (Roth, Pontzen & Peiris 2016; Rey & Pontzen 2018; Stopyra et al. 2020) directly on its single- and multi-level white-noise hierarchy (using the `MUSIC` random number generator). Users can simultaneously constrain linear properties (`overdensity`, `potential`, `vx`, `vy`, `vz`, `Lx`, `Ly`, `Lz`) and quadratic high-pass-filtered `variance` over geometric or Lagrangian point-file regions while minimizing $\Delta\chi^2$ under the $\Lambda$CDM prior. Because modifications act on the shared primordial white-noise field prior to perturbation theory, 1LPT/2LPT, distinct CDM/baryon transfer functions, `patch_lowk_correction`, and all output plugins inherit the modified field automatically.
+
+See [docs/genetic_modifications.md](docs/genetic_modifications.md) for the full `[genetic]` parameter reference, unit conventions, dry-run workflow, and citation details.
 
 
 ## Disclaimer

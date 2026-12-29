@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <typeinfo>
+#include <vector>
 
 #include <logger.hh>
 
@@ -89,6 +90,9 @@ public:
                                  typeid(out_value).name() + '.');
     }
   }
+
+  //! default constructor creating an empty in-memory configuration
+  config_file() : iline_(0), items_() {}
 
   //! constructor of class config_file
   /*! @param filename the path/name of the configuration file to be parsed
@@ -187,7 +191,7 @@ public:
    *  @param key the key name to be checked
    *  @return true if the key is present, false otherwise
    */
-  bool contains_key(std::string const &section, std::string const &key) {
+  bool contains_key(std::string const &section, std::string const &key) const {
     std::map<std::string, std::string>::const_iterator i =
         items_.find(section + '/' + key);
     if (i == items_.end())
@@ -199,11 +203,23 @@ public:
   /*! @param key the key name to be checked
    *  @return true if the key is present, false otherwise
    */
-  bool contains_key(std::string const &key) {
+  bool contains_key(std::string const &key) const {
     std::map<std::string, std::string>::const_iterator i = items_.find(key);
     if (i == items_.end())
       return false;
     return true;
+  }
+
+  //! returns all key names stored under the specified section (without the "section/" prefix)
+  std::vector<std::string> get_keys_in_section(std::string const &section) const {
+    std::vector<std::string> keys;
+    const std::string prefix = section + '/';
+    for (auto it = items_.lower_bound(prefix); it != items_.end(); ++it) {
+      if (it->first.compare(0, prefix.size(), prefix) != 0)
+        break;
+      keys.push_back(it->first.substr(prefix.size()));
+    }
+    return keys;
   }
 
   //! return value of a key

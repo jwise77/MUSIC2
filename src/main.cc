@@ -57,6 +57,7 @@ extern "C"
 #include <fd_schemes.hh>
 #include <random.hh>
 #include <densities.hh>
+#include <genetic_modifications.hh>
 
 #include <convolution_kernel.hh>
 #include <perturbation_theory.hh>
@@ -711,13 +712,20 @@ int main(int argc, const char *argv[])
 	music::ulog.Print("Grid structure for density convolution:");
 	rh_TF.output_log();
 
+	const bool do_genetic = cf.get_value_safe<bool>("genetic", "enabled", false);
+	const bool genetic_dry_run = do_genetic && cf.get_value_safe<bool>("genetic", "dry_run", false);
+
 	//------------------------------------------------------------------------------
-	//... initialize the output plug-in
+	//... initialize the output plug-in (skipped in [genetic] dry_run mode)
 	//------------------------------------------------------------------------------
 	std::string outformat, outfname;
-	outformat = cf.get_value<std::string>("output", "format");
-	outfname = cf.get_value<std::string>("output", "filename");
-	output_plugin *the_output_plugin = select_output_plugin(cf);
+	output_plugin *the_output_plugin = nullptr;
+	if (!genetic_dry_run)
+	{
+		outformat = cf.get_value<std::string>("output", "format");
+		outfname = cf.get_value<std::string>("output", "filename");
+		the_output_plugin = select_output_plugin(cf);
+	}
 
 	//------------------------------------------------------------------------------
 	//... initialize the random numbers
@@ -727,6 +735,22 @@ int main(int argc, const char *argv[])
 	music::ilog << "-------------------------------------------------------------------------------" << std::endl;
 	music::ilog << "Computing white noise..." << std::endl;
 	rand.initialize_for_grid_structure( rh_TF );
+
+	//------------------------------------------------------------------------------
+	//... apply genetic modifications to the white noise hierarchy (if enabled)
+	//------------------------------------------------------------------------------
+	if (do_genetic)
+	{
+		genetic::ModificationManager gm(cf, *the_cosmo_calc, rh_TF);
+		gm.apply(rand);
+		if (genetic_dry_run)
+		{
+			if (CONFIG::FFTW_threads_ok)
+				FFTW_API(cleanup_threads)();
+			music::ilog << " - Done (genetic dry_run)!" << std::endl << std::endl;
+			return 0;
+		}
+	}
 
 	//------------------------------------------------------------------------------
 	//... initialize the Poisson solver

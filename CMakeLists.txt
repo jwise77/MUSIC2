@@ -215,6 +215,52 @@ endif()
 ########################################################################################################################
 
 ########################################################################################################################
+# Unit & integration tests
+option(ENABLE_TESTS "Build and register unit and integration tests" ON)
+if(ENABLE_TESTS)
+  enable_testing()
+
+  add_executable(test_genetic_unit
+    ${PROJECT_SOURCE_DIR}/tests/test_genetic_unit.cc
+    ${PROJECT_SOURCE_DIR}/src/genetic_region.cc
+    ${PROJECT_SOURCE_DIR}/src/genetic_field.cc
+    ${PROJECT_SOURCE_DIR}/src/genetic_modifications.cc
+    ${PROJECT_SOURCE_DIR}/src/logger.cc
+  )
+  set_target_properties(test_genetic_unit PROPERTIES CXX_STANDARD 17)
+  if(CODE_PRECISION STREQUAL "FLOAT")
+    if(FFTW3_SINGLE_THREADS_FOUND)
+      target_link_libraries(test_genetic_unit PRIVATE FFTW3::FFTW3_SINGLE_THREADS)
+      target_compile_definitions(test_genetic_unit PRIVATE "USE_FFTW_THREADS")
+    endif()
+    target_link_libraries(test_genetic_unit PRIVATE FFTW3::FFTW3_SINGLE_SERIAL)
+  elseif(CODE_PRECISION STREQUAL "DOUBLE")
+    if(FFTW3_DOUBLE_THREADS_FOUND)
+      target_link_libraries(test_genetic_unit PRIVATE FFTW3::FFTW3_DOUBLE_THREADS)
+      target_compile_definitions(test_genetic_unit PRIVATE "USE_FFTW_THREADS")
+    endif()
+    target_link_libraries(test_genetic_unit PRIVATE FFTW3::FFTW3_DOUBLE_SERIAL)
+  elseif(CODE_PRECISION STREQUAL "LONGDOUBLE")
+    if(FFTW3_LONGDOUBLE_THREADS_FOUND)
+      target_link_libraries(test_genetic_unit PRIVATE FFTW3::FFTW3_LONGDOUBLE_THREADS)
+      target_compile_definitions(test_genetic_unit PRIVATE "USE_FFTW_THREADS")
+    endif()
+    target_link_libraries(test_genetic_unit PRIVATE FFTW3::FFTW3_LONGDOUBLE_SERIAL)
+  endif()
+  target_include_directories(test_genetic_unit PRIVATE ${GSL_INCLUDE_DIR})
+  target_link_libraries(test_genetic_unit PRIVATE GSL::gsl)
+  add_test(NAME genetic_unit COMMAND test_genetic_unit)
+
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_FOUND AND HDF5_FOUND)
+    add_test(
+      NAME genetic_e2e
+      COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test_genetic_e2e.py $<TARGET_FILE:${PRGNAME}>
+    )
+  endif()
+endif(ENABLE_TESTS)
+
+########################################################################################################################
 # CPU specifics
 if(APPLE)
     # prevent linking problems on recent MacOS, enable exceptions (disabled otherwise) 

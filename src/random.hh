@@ -113,6 +113,7 @@ protected:
 		size_t size;
 		std::vector<T> data; // used when the cache is kept in memory
 		std::string fname;   // used when the cache is kept on disk
+		bool is_override = false; // true when populated externally (e.g. genetic modifications)
 	};
 	std::string cache_mode_; // "disk" (default), "memory" or "no"
 	std::string cache_dir_;
@@ -161,18 +162,47 @@ public:
 		generator_->initialize_for_grid_structure(refh);
 	}
 
+	//! store an externally modified white noise field (e.g. from genetic modifications) for subsequent load() calls
+	template <typename array>
+	void set_noise_override(int ilevel, const array &A)
+	{
+		cached_noise c{{A.nx_, A.ny_, A.nz_}, {A.ox_, A.oy_, A.oz_}, A.data_.size(), {}, {}, true};
+		if (cache_mode_ == "disk")
+		{
+			c.fname = cache_dir_ + "/music_noise_override_" + std::to_string(getpid()) + "_level_" + std::to_string(ilevel) + ".bin";
+			std::ofstream ofs(c.fname, std::ios::binary | std::ios::trunc);
+			ofs.write(reinterpret_cast<const char *>(A.data_.data()), A.data_.size() * sizeof(T));
+			if (!ofs)
+				throw std::runtime_error("Could not write modified white noise cache file " + c.fname);
+		}
+		else
+		{
+			c.data = A.data_;
+		}
+		if (noise_cache_.count(ilevel) && !noise_cache_[ilevel].fname.empty() && noise_cache_[ilevel].fname != c.fname)
+			std::remove(noise_cache_[ilevel].fname.c_str());
+		noise_cache_[ilevel] = std::move(c);
+	}
+
+	//! returns true if an external white noise override has been registered for ilevel
+	bool has_noise_override(int ilevel) const
+	{
+		auto it = noise_cache_.find(ilevel);
+		return it != noise_cache_.end() && it->second.is_override;
+	}
+
 	//! load random numbers to a new array
 	template <typename array>
 	void load(array &A, int ilevel)
 	{
-		if (cache_mode_ != "no")
+		auto it = noise_cache_.find(ilevel);
+		if (it != noise_cache_.end() && (cache_mode_ != "no" || it->second.is_override))
 		{
-			auto it = noise_cache_.find(ilevel);
-			if (it != noise_cache_.end() && it->second.n == std::array<size_t, 3>{A.nx_, A.ny_, A.nz_} &&
+			if (it->second.n == std::array<size_t, 3>{A.nx_, A.ny_, A.nz_} &&
 					it->second.o == std::array<int, 3>{A.ox_, A.oy_, A.oz_} && it->second.size == A.data_.size())
 			{
 				double wtime = get_wtime();
-				if (cache_mode_ == "memory")
+				if (it->second.fname.empty())
 					A.data_ = it->second.data;
 				else
 				{
@@ -181,8 +211,13 @@ public:
 					if (!ifs)
 						throw std::runtime_error("Could not read white noise cache file " + it->second.fname);
 				}
-				music::ilog << "Reusing cached white noise for level " << ilevel << " (took " << get_wtime() - wtime << " s)" << std::endl;
+				music::ilog << (it->second.is_override ? "Using modified white noise for level " : "Reusing cached white noise for level ")
+				            << ilevel << " (took " << get_wtime() - wtime << " s)" << std::endl;
 				return;
+			}
+			else if (it->second.is_override)
+			{
+				throw std::runtime_error("Modified white noise override shape mismatch on level " + std::to_string(ilevel));
 			}
 		}
 
@@ -191,7 +226,7 @@ public:
 		if (cache_mode_ == "no")
 			return;
 
-		cached_noise c{{A.nx_, A.ny_, A.nz_}, {A.ox_, A.oy_, A.oz_}, A.data_.size(), {}, {}};
+		cached_noise c{{A.nx_, A.ny_, A.nz_}, {A.ox_, A.oy_, A.oz_}, A.data_.size(), {}, {}, false};
 		if (cache_mode_ == "memory")
 			c.data = A.data_;
 		else
