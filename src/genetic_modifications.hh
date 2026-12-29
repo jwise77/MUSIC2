@@ -88,17 +88,36 @@ QuantityType parse_quantity_type(const std::string &str);
 std::string quantity_to_string(QuantityType q);
 std::string quantity_units_string(QuantityType q, bool linear_z0);
 bool is_quadratic_quantity(QuantityType q) noexcept;
+bool is_angular_momentum_quantity(QuantityType q) noexcept;
 SpectralOperator spectral_operator_for_quantity(QuantityType q) noexcept;
 
 //! Parse target type string ("relative" | "absolute")
 TargetType parse_target_type(const std::string &str);
 
-//! Build the finest-level real-space localization covector a_finest for any linear observable
+//! Parse and strictly validate all [genetic] global keys and indexed mod[<idx>].* entries
+std::vector<ModificationSpec> parse_genetic_modifications(const config_file &cf,
+                                                          UnitMode units,
+                                                          double boxlength);
+
+//! Build the finest-level real-space localization covector a_finest for any single-operator linear observable
+//! (Overdensity, Potential, Vx, Vy, Vz)
 LevelField build_linear_localization_covector(const LevelGeometry &finest_geom,
                                               const FlaggedRegion &region,
                                               size_t finest_level_idx,
                                               QuantityType q,
                                               double linear_scale = 1.0);
+
+//! Build the pair of finest-level real-space localization covectors and velocity operators
+//! for specific angular momentum observables (Lx, Ly, Lz):
+//! L_dir = <cov_pos, v_{dir+2}> + <cov_neg, v_{dir+1}>
+void build_angular_momentum_covectors(const LevelGeometry &finest_geom,
+                                      const FlaggedRegion &region,
+                                      size_t finest_level_idx,
+                                      QuantityType q,
+                                      LevelField &cov_pos,
+                                      SpectralOperator &op_pos,
+                                      LevelField &cov_neg,
+                                      SpectralOperator &op_neg);
 
 //! High-pass Fermi filter used by Rey & Pontzen (2018) filtered variance modification
 double highpass_fermi_filter(double k_mpch, double k_cut_mpch) noexcept;
@@ -147,7 +166,8 @@ class ModificationManager
 public:
   ModificationManager(const config_file &cf,
                       const cosmology::calculator &cosmo_calc,
-                      const refinement_hierarchy &rh_TF);
+                      const refinement_hierarchy &rh_TF,
+                      const refinement_hierarchy &rh_Poisson);
 
   //! Load white noise from rand, apply genetic modifications, log summary, and store modified noise overrides
   void apply(noise_generator &rand);
@@ -158,6 +178,7 @@ private:
   const config_file &cf_;
   const cosmology::calculator &cosmo_calc_;
   const refinement_hierarchy &rh_TF_;
+  const refinement_hierarchy &rh_Poisson_;
   unsigned levelmin_TF_ = 0;
   unsigned levelmax_ = 0;
   UnitMode units_ = UnitMode::Default;

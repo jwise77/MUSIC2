@@ -10,13 +10,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <limits>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 
 #include "logger.hh"
-#include "plugins/point_file_reader.hh"
 
 namespace genetic
 {
@@ -59,7 +60,16 @@ std::array<int, 3> parse_triple_int(const std::string &str, const std::string &k
   return v;
 }
 
-//! Robust 3D incremental convex hull (Beneath-Beyond) immune to coplanar/FMA degeneracies
+//! Signed periodic displacement (val - anc) wrapped into [-0.5, 0.5) in fractional box units
+inline double wrapped_delta_unit(double val, double anc) noexcept
+{
+  double d = val - anc;
+  d -= std::floor(d + 0.5);
+  return d;
+}
+
+//! Scale-normalized 3D incremental convex hull (Beneath-Beyond) immune to coplanar/FMA
+//! degeneracies and floating-point underflow at arbitrary zoom depths (levelmax >= 16).
 struct SimpleConvexHull3D
 {
   struct Vec3
@@ -70,10 +80,11 @@ struct SimpleConvexHull3D
   {
     size_t a, b, c;
     Vec3 v0;
-    Vec3 n; //!< Unit outward normal
+    Vec3 n; //!< Unit outward normal in scale-normalized coordinates
   };
 
   Vec3 anchor{0.0, 0.0, 0.0};
+  double inv_scale = 1.0;
   std::vector<Face> faces;
 
   static inline Vec3 sub(const Vec3 &u, const Vec3 &v) noexcept { return {u.x - v.x, u.y - v.y, u.z - v.z}; }
@@ -89,7 +100,7 @@ struct SimpleConvexHull3D
   {
     Vec3 n = cross(sub(pts[b], pts[a]), sub(pts[c], pts[a]));
     const double nlen = std::sqrt(norm2(n));
-    if (nlen <= 1e-15)
+    if (nlen <= 1e-18)
       return false;
     n = {n.x / nlen, n.y / nlen, n.z / nlen};
     if (dot(n, sub(interior, pts[a])) > 0.0)
@@ -101,20 +112,55 @@ struct SimpleConvexHull3D
     return true;
   }
 
-  void build(const std::vector<double> &flat_pts, const Vec3 &anchor_in)
+  //! Build convex hull from periodic fractional box coordinates [0, 1)
+  void build_from_box_points(const std::vector<double> &points_box)
   {
-    anchor = anchor_in;
-    const size_t npts = flat_pts.size() / 3;
-    std::vector<Vec3> pts(npts);
-    for (size_t i = 0; i < npts; ++i)
-      pts[i] = {flat_pts[3 * i], flat_pts[3 * i + 1], flat_pts[3 * i + 2]};
+    const size_t npts = points_box.size() / 3;
+    if (npts < 4)
+      throw std::runtime_error("convex_hull point cloud requires at least 4 points");
 
-    // Pick 4 non-coplanar points forming a non-degenerate initial tetrahedron
+    // Step 1: Compute periodic-safe circular-mean anchor, then refine to unwrapped arithmetic centroid
+    std::array<double, 3> sum_sin{{0.0, 0.0, 0.0}};
+    std::array<double, 3> sum_cos{{0.0, 0.0, 0.0}};
+    for (size_t p = 0; p < npts; ++p)
+    {
+      for (int d = 0; d < 3; ++d)
+      {
+        const double theta = 2.0 * M_PI * points_box[3 * p + d];
+        sum_sin[d] += std::sin(theta);
+        sum_cos[d] += std::cos(theta);
+      }
+    }
+    std::array<double, 3> anc{{0.0, 0.0, 0.0}};
+    for (int d = 0; d < 3; ++d)
+    {
+      double angle = std::atan2(sum_sin[d], sum_cos[d]);
+      if (angle < 0.0)
+        angle += 2.0 * M_PI;
+      anc[d] = angle / (2.0 * M_PI);
+    }
+    std::array<double, 3> sum_rel{{0.0, 0.0, 0.0}};
+    for (size_t p = 0; p < npts; ++p)
+      for (int d = 0; d < 3; ++d)
+        sum_rel[d] += wrapped_delta_unit(points_box[3 * p + d], anc[d]);
+    for (int d = 0; d < 3; ++d)
+      anc[d] = LevelGeometry::wrap_unit(anc[d] + sum_rel[d] / static_cast<double>(npts));
+    anchor = {anc[0], anc[1], anc[2]};
+
+    // Step 2: Unwrap relative to centered anchor and determine cloud diameter for O(1) scale normalization
+    std::vector<Vec3> raw(npts);
+    for (size_t p = 0; p < npts; ++p)
+    {
+      raw[p] = {wrapped_delta_unit(points_box[3 * p + 0], anchor.x),
+                wrapped_delta_unit(points_box[3 * p + 1], anchor.y),
+                wrapped_delta_unit(points_box[3 * p + 2], anchor.z)};
+    }
+
     size_t i0 = 0, i1 = 0, i2 = 0, i3 = 0;
     double best = -1.0;
     for (size_t i = 0; i < npts; ++i)
     {
-      const double d2 = norm2(sub(pts[i], pts[0]));
+      const double d2 = norm2(sub(raw[i], raw[0]));
       if (d2 > best)
       {
         best = d2;
@@ -124,17 +170,25 @@ struct SimpleConvexHull3D
     best = -1.0;
     for (size_t i = 0; i < npts; ++i)
     {
-      const double d2 = norm2(sub(pts[i], pts[i0]));
+      const double d2 = norm2(sub(raw[i], raw[i0]));
       if (d2 > best)
       {
         best = d2;
         i1 = i;
       }
     }
-    if (best <= 1e-24)
+    if (!(best > 0.0))
       throw std::runtime_error("convex_hull point cloud is degenerate (all points coincide)");
 
-    const Vec3 e01 = sub(pts[i1], pts[i0]);
+    const double scale = std::sqrt(best);
+    inv_scale = 1.0 / scale;
+
+    // Rescale all points to dimensionless O(1) coordinates (diameter ~ 1)
+    std::vector<Vec3> pts(npts);
+    for (size_t i = 0; i < npts; ++i)
+      pts[i] = {raw[i].x * inv_scale, raw[i].y * inv_scale, raw[i].z * inv_scale};
+
+    const Vec3 e01 = sub(pts[i1], pts[i0]); // unit length
     best = -1.0;
     for (size_t i = 0; i < npts; ++i)
     {
@@ -145,21 +199,23 @@ struct SimpleConvexHull3D
         i2 = i;
       }
     }
-    if (best <= 1e-24)
+    if (best <= 1e-20)
       throw std::runtime_error("convex_hull point cloud is collinear");
 
-    const Vec3 n012 = cross(e01, sub(pts[i2], pts[i0]));
+    Vec3 n012 = cross(e01, sub(pts[i2], pts[i0]));
+    const double n012_len = std::sqrt(norm2(n012));
+    n012 = {n012.x / n012_len, n012.y / n012_len, n012.z / n012_len};
     best = -1.0;
     for (size_t i = 0; i < npts; ++i)
     {
-      const double vol = std::fabs(dot(n012, sub(pts[i], pts[i0])));
-      if (vol > best)
+      const double dist = std::fabs(dot(n012, sub(pts[i], pts[i0])));
+      if (dist > best)
       {
-        best = vol;
+        best = dist;
         i3 = i;
       }
     }
-    if (best <= 1e-24)
+    if (best <= 1e-12)
       throw std::runtime_error("convex_hull point cloud is coplanar");
 
     const Vec3 interior{
@@ -232,18 +288,9 @@ struct SimpleConvexHull3D
 
   bool contains_box(const std::array<double, 3> &x_box) const noexcept
   {
-    auto unwrap_coord = [](double val, double anc) -> double
-    {
-      const double d = val - anc;
-      if (d > 0.5)
-        return val - 1.0;
-      if (d < -0.5)
-        return val + 1.0;
-      return val;
-    };
-    const Vec3 q{unwrap_coord(x_box[0], anchor.x),
-                 unwrap_coord(x_box[1], anchor.y),
-                 unwrap_coord(x_box[2], anchor.z)};
+    const Vec3 q{wrapped_delta_unit(x_box[0], anchor.x) * inv_scale,
+                 wrapped_delta_unit(x_box[1], anchor.y) * inv_scale,
+                 wrapped_delta_unit(x_box[2], anchor.z) * inv_scale};
     for (const auto &f : faces)
     {
       if (dot(f.n, sub(q, f.v0)) > 1e-11)
@@ -286,9 +333,9 @@ void dilate_flagged_cells(std::vector<size_t> &cells, const LevelGeometry &geom,
             }
             else
             {
-              if (nx_i < static_cast<long>(geom.pad_x) || nx_i >= static_cast<long>(geom.nx - geom.pad_x) ||
-                  ny_i < static_cast<long>(geom.pad_y) || ny_i >= static_cast<long>(geom.ny - geom.pad_y) ||
-                  nz_i < static_cast<long>(geom.pad_z) || nz_i >= static_cast<long>(geom.nz - geom.pad_z))
+              if (nx_i < static_cast<long>(geom.interior_beg_x()) || nx_i >= static_cast<long>(geom.interior_end_x()) ||
+                  ny_i < static_cast<long>(geom.interior_beg_y()) || ny_i >= static_cast<long>(geom.interior_end_y()) ||
+                  nz_i < static_cast<long>(geom.interior_beg_z()) || nz_i >= static_cast<long>(geom.interior_end_z()))
                 continue;
             }
             next_mask[geom.linear_index(static_cast<size_t>(nx_i),
@@ -312,14 +359,20 @@ void check_boundary_safety(const std::string &region_name,
     return;
 
   constexpr size_t border_safety = 3;
+  const size_t ibeg = geom.interior_beg_x();
+  const size_t iend = geom.interior_end_x();
+  const size_t jbeg = geom.interior_beg_y();
+  const size_t jend = geom.interior_end_y();
+  const size_t kbeg = geom.interior_beg_z();
+  const size_t kend = geom.interior_end_z();
   bool near_edge = false;
   for (size_t idx : cells)
   {
     size_t ix = 0, iy = 0, iz = 0;
     geom.coords_from_linear_index(idx, ix, iy, iz);
-    if (ix < geom.pad_x + border_safety || ix + border_safety >= geom.nx - geom.pad_x ||
-        iy < geom.pad_y + border_safety || iy + border_safety >= geom.ny - geom.pad_y ||
-        iz < geom.pad_z + border_safety || iz + border_safety >= geom.nz - geom.pad_z)
+    if (ix < ibeg + border_safety || ix + border_safety >= iend ||
+        iy < jbeg + border_safety || iy + border_safety >= jend ||
+        iz < kbeg + border_safety || iz + border_safety >= kend)
     {
       near_edge = true;
       break;
@@ -344,6 +397,9 @@ bool LevelGeometry::point_box_unshifted_to_cell(const std::array<double, 3> &x_b
   const std::array<size_t, 3> pad{{pad_x, pad_y, pad_z}};
   const std::array<size_t, 3> n_arr{{nx, ny, nz}};
 
+  const std::array<size_t, 3> ibeg{{interior_beg_x(), interior_beg_y(), interior_beg_z()}};
+  const std::array<size_t, 3> iend{{interior_end_x(), interior_end_y(), interior_end_z()}};
+
   for (int d = 0; d < 3; ++d)
   {
     const double x_shifted = wrap_unit(x_box[d] - rshift[d]);
@@ -366,10 +422,10 @@ bool LevelGeometry::point_box_unshifted_to_cell(const std::array<double, 3> &x_b
       while (rel >= n_full_int / 2)
         rel -= n_full_int;
 
-      const int unpadded_size = static_cast<int>(n_arr[d] - 2 * pad[d]);
-      if (rel < 0 || rel >= unpadded_size)
+      const int grid_i = rel + static_cast<int>(pad[d]);
+      if (grid_i < static_cast<int>(ibeg[d]) || grid_i >= static_cast<int>(iend[d]))
         return false;
-      cell_idx[d] = rel + static_cast<int>(pad[d]);
+      cell_idx[d] = grid_i;
     }
   }
 
@@ -381,7 +437,8 @@ bool LevelGeometry::point_box_unshifted_to_cell(const std::array<double, 3> &x_b
 
 std::vector<LevelGeometry> build_level_geometries(const refinement_hierarchy &rh_TF,
                                                   unsigned levelmin_TF,
-                                                  double boxlength)
+                                                  double boxlength,
+                                                  const refinement_hierarchy *rh_Poisson)
 {
   const unsigned levelmax = rh_TF.levelmax();
   const auto rshift = rh_TF.get_coord_shift();
@@ -407,6 +464,8 @@ std::vector<LevelGeometry> build_level_geometries(const refinement_hierarchy &rh
       g.pad_x = g.pad_y = g.pad_z = 0;
       g.ox_abs = g.oy_abs = g.oz_abs = 0;
       g.ox_rel = g.oy_rel = g.oz_rel = 0;
+      g.out_beg_x = g.out_beg_y = g.out_beg_z = 0;
+      g.out_end_x = g.out_end_y = g.out_end_z = nbase;
     }
     else
     {
@@ -434,6 +493,31 @@ std::vector<LevelGeometry> build_level_geometries(const refinement_hierarchy &rh
       g.ox_rel = rh_TF.offset(ilevel, 0);
       g.oy_rel = rh_TF.offset(ilevel, 1);
       g.oz_rel = rh_TF.offset(ilevel, 2);
+
+      // Default output interior is the unpadded rh_TF patch; restrict to rh_Poisson when supplied
+      g.out_beg_x = g.pad_x;
+      g.out_end_x = g.nx - g.pad_x;
+      g.out_beg_y = g.pad_y;
+      g.out_end_y = g.ny - g.pad_y;
+      g.out_beg_z = g.pad_z;
+      g.out_end_z = g.nz - g.pad_z;
+
+      if (rh_Poisson != nullptr && ilevel >= rh_Poisson->levelmin() && ilevel <= rh_Poisson->levelmax())
+      {
+        auto clamp_bounds = [&](int d, int ox_tf, size_t pad_d, size_t n_d, size_t &beg_out, size_t &end_out)
+        {
+          const int start_padded = ox_tf - static_cast<int>(pad_d);
+          const int p_off = rh_Poisson->offset_abs(ilevel, d);
+          const int p_sz = static_cast<int>(rh_Poisson->size(ilevel, d));
+          const int b = std::max(static_cast<int>(pad_d), std::min(static_cast<int>(n_d - pad_d), p_off - start_padded));
+          const int e = std::max(b, std::min(static_cast<int>(n_d - pad_d), p_off + p_sz - start_padded));
+          beg_out = static_cast<size_t>(b);
+          end_out = static_cast<size_t>(e);
+        };
+        clamp_bounds(0, g.ox_abs, g.pad_x, g.nx, g.out_beg_x, g.out_end_x);
+        clamp_bounds(1, g.oy_abs, g.pad_y, g.ny, g.out_beg_y, g.out_end_y);
+        clamp_bounds(2, g.oz_abs, g.pad_z, g.nz, g.out_beg_z, g.out_end_z);
+      }
     }
 
     g.nzp = 2 * (g.nz / 2 + 1);
@@ -482,14 +566,20 @@ std::map<std::string, RegionSpec> parse_genetic_regions(const config_file &cf,
                                                         UnitMode units,
                                                         double boxlength)
 {
+  static const std::set<std::string> valid_region_subkeys = {
+      "type", "center", "radius", "semi_axes", "side", "extent",
+      "file", "mode", "point_shift", "point_levelmin", "expand_cells"};
   std::set<std::string> names;
   for (const std::string &key : cf.get_keys_in_section("genetic"))
   {
     if (key.compare(0, 7, "region[") == 0)
     {
-      const size_t rb = key.find(']');
-      if (rb == std::string::npos || rb <= 7)
+      const size_t rb = key.find("].");
+      if (rb == std::string::npos || rb <= 7 || rb + 2 >= key.size())
         throw std::runtime_error("Malformed [genetic] region key: '" + key + "'");
+      const std::string subkey = key.substr(rb + 2);
+      if (valid_region_subkeys.find(subkey) == valid_region_subkeys.end())
+        throw std::runtime_error("Unknown [genetic] region key: '" + key + "'");
       names.insert(key.substr(7, rb - 7));
     }
   }
@@ -597,38 +687,83 @@ FlaggedRegion FlaggedRegion::build(const RegionSpec &spec,
   reg.name = spec.name;
   reg.flagged_cells.resize(levels.size());
 
-  // Pre-load Lagrangian point coordinates if PointFile
+  // Pre-load Lagrangian point coordinates if PointFile (direct whitespace/comment-safe parser)
   std::vector<double> points_box; // flat [x0, y0, z0, x1, y1, z1, ...] in unshifted [0, 1)
   if (spec.type == RegionType::PointFile)
   {
-    std::vector<double> raw;
-    point_reader pfr;
-    pfr.read_points_from_file(spec.point_file, static_cast<float>(vfact), raw);
+    std::ifstream ifs(spec.point_file);
+    if (!ifs)
+      throw std::runtime_error("Cannot open point file '" + spec.point_file + "' for genetic region '" + spec.name + "'");
 
     const double boxlength = levels[0].boxlength;
-    const size_t stride = (pfr.num_columns == 6) ? 6 : 3;
-    const size_t col_offset = (pfr.num_columns == 6) ? 3 : 0; // un-displaced Lagrangian coords when 6-col
-    const size_t npts = raw.size() / stride;
-    points_box.resize(3 * npts);
-
-    for (size_t p = 0; p < npts; ++p)
+    size_t expected_cols = 0;
+    size_t line_no = 0;
+    std::string line;
+    while (std::getline(ifs, line))
     {
+      ++line_no;
+      const size_t hash_pos = line.find('#');
+      if (hash_pos != std::string::npos)
+        line.erase(hash_pos);
+
+      std::istringstream iss(line);
+      std::vector<double> row_vals;
+      std::string tok;
+      while (iss >> tok)
+      {
+        size_t pos = 0;
+        double val = 0.0;
+        try
+        {
+          val = std::stod(tok, &pos);
+        }
+        catch (const std::exception &)
+        {
+          throw std::runtime_error("Non-numeric token '" + tok + "' on line " + std::to_string(line_no) +
+                                   " of point file '" + spec.point_file + "'");
+        }
+        if (pos != tok.size() || !std::isfinite(val))
+          throw std::runtime_error("Invalid numeric token '" + tok + "' on line " + std::to_string(line_no) +
+                                   " of point file '" + spec.point_file + "'");
+        row_vals.push_back(val);
+      }
+      if (row_vals.empty())
+        continue;
+
+      if (expected_cols == 0)
+      {
+        if (row_vals.size() != 3 && row_vals.size() != 6)
+          throw std::runtime_error("Point file '" + spec.point_file + "' must have 3 or 6 columns (got " +
+                                   std::to_string(row_vals.size()) + " on line " + std::to_string(line_no) + ")");
+        expected_cols = row_vals.size();
+        if (expected_cols == 6 && !(vfact * boxlength > 0.0))
+          throw std::runtime_error("6-column point file '" + spec.point_file + "' requires positive vfact * boxlength");
+      }
+      else if (row_vals.size() != expected_cols)
+      {
+        throw std::runtime_error("Inconsistent column count on line " + std::to_string(line_no) +
+                                 " of point file '" + spec.point_file + "' (expected " +
+                                 std::to_string(expected_cols) + ", got " + std::to_string(row_vals.size()) + ")");
+      }
+
       for (int d = 0; d < 3; ++d)
       {
-        double coord = raw[p * stride + col_offset + d];
+        double coord = row_vals[d];
         if (units == UnitMode::MpcH)
           coord /= boxlength;
+        if (expected_cols == 6)
+          coord -= row_vals[3 + d] / (vfact * boxlength);
         if (spec.has_point_shift)
           coord -= static_cast<double>(spec.point_shift[d]) / static_cast<double>(1ull << spec.point_levelmin);
-        points_box[3 * p + d] = LevelGeometry::wrap_unit(coord);
+        points_box.push_back(LevelGeometry::wrap_unit(coord));
       }
     }
 
-    if (npts == 0)
+    if (points_box.empty())
       throw std::runtime_error("Point file '" + spec.point_file + "' for genetic region '" + spec.name + "' is empty");
   }
 
-  // Optional convex hull built once from unwrapped points in [0, 1)
+  // Optional scale-normalized convex hull built once from periodic fractional box coordinates
   std::unique_ptr<SimpleConvexHull3D> hull;
   if (spec.type == RegionType::PointFile && spec.point_mode == PointFileMode::ConvexHull)
   {
@@ -637,22 +772,8 @@ FlaggedRegion FlaggedRegion::build(const RegionSpec &spec,
       throw std::runtime_error("convex_hull mode for genetic region '" + spec.name +
                                "' requires at least 4 points (got " + std::to_string(npts) + ")");
 
-    std::vector<double> unwrapped = points_box;
-    const SimpleConvexHull3D::Vec3 anchor{unwrapped[0], unwrapped[1], unwrapped[2]};
-    for (size_t p = 0; p < npts; ++p)
-    {
-      const double anc[3] = {anchor.x, anchor.y, anchor.z};
-      for (int d = 0; d < 3; ++d)
-      {
-        double diff = unwrapped[3 * p + d] - anc[d];
-        if (diff > 0.5)
-          unwrapped[3 * p + d] -= 1.0;
-        else if (diff < -0.5)
-          unwrapped[3 * p + d] += 1.0;
-      }
-    }
     hull = std::make_unique<SimpleConvexHull3D>();
-    hull->build(unwrapped, anchor);
+    hull->build_from_box_points(points_box);
   }
 
   for (size_t m = 0; m < levels.size(); ++m)
@@ -664,12 +785,12 @@ FlaggedRegion FlaggedRegion::build(const RegionSpec &spec,
         spec.center_box[1] * g.boxlength,
         spec.center_box[2] * g.boxlength};
 
-    const size_t i_beg = g.is_periodic ? 0 : g.pad_x;
-    const size_t i_end = g.is_periodic ? g.nx : (g.nx - g.pad_x);
-    const size_t j_beg = g.is_periodic ? 0 : g.pad_y;
-    const size_t j_end = g.is_periodic ? g.ny : (g.ny - g.pad_y);
-    const size_t k_beg = g.is_periodic ? 0 : g.pad_z;
-    const size_t k_end = g.is_periodic ? g.nz : (g.nz - g.pad_z);
+    const size_t i_beg = g.interior_beg_x();
+    const size_t i_end = g.interior_end_x();
+    const size_t j_beg = g.interior_beg_y();
+    const size_t j_end = g.interior_end_y();
+    const size_t k_beg = g.interior_beg_z();
+    const size_t k_end = g.interior_end_z();
 
     if (spec.type == RegionType::Sphere)
     {
@@ -821,14 +942,31 @@ std::array<double, 3> FlaggedRegion::wrapped_centroid_mpch(size_t m, const Level
     }
   }
 
-  std::array<double, 3> centroid{{0.0, 0.0, 0.0}};
+  std::array<double, 3> anchor{{0.0, 0.0, 0.0}};
   for (int d = 0; d < 3; ++d)
   {
     double angle = std::atan2(sum_sin[d], sum_cos[d]);
     if (angle < 0.0)
       angle += 2.0 * M_PI;
-    centroid[d] = angle / two_pi_over_L;
+    anchor[d] = angle / two_pi_over_L;
   }
+
+  // Unwrap relative to the periodic-safe circular-mean anchor so the true arithmetic
+  // center of mass satisfies sum_i wrapped_delta(q_i, centroid) == 0 to machine precision.
+  std::array<double, 3> sum_rel{{0.0, 0.0, 0.0}};
+  for (size_t idx : cells)
+  {
+    size_t i = 0, j = 0, k = 0;
+    geom.coords_from_linear_index(idx, i, j, k);
+    const auto pos = geom.cell_center_mpch_unshifted(i, j, k);
+    for (int d = 0; d < 3; ++d)
+      sum_rel[d] += geom.wrapped_delta_mpch(pos[d], anchor[d]);
+  }
+
+  std::array<double, 3> centroid{{0.0, 0.0, 0.0}};
+  const double inv_n = 1.0 / static_cast<double>(cells.size());
+  for (int d = 0; d < 3; ++d)
+    centroid[d] = LevelGeometry::wrap_unit((anchor[d] + sum_rel[d] * inv_n) / geom.boxlength) * geom.boxlength;
   return centroid;
 }
 

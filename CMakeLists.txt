@@ -253,10 +253,19 @@ if(ENABLE_TESTS)
 
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND AND HDF5_FOUND)
-    add_test(
-      NAME genetic_e2e
-      COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test_genetic_e2e.py $<TARGET_FILE:${PRGNAME}>
+    execute_process(
+      COMMAND ${Python3_EXECUTABLE} -c "import numpy, h5py"
+      RESULT_VARIABLE _MUSIC_PY_TEST_DEPS_RC
+      OUTPUT_QUIET ERROR_QUIET
     )
+    if(_MUSIC_PY_TEST_DEPS_RC EQUAL 0)
+      add_test(
+        NAME genetic_e2e
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test_genetic_e2e.py $<TARGET_FILE:${PRGNAME}>
+      )
+    else()
+      message(STATUS "Skipping genetic_e2e test registration: Python3 numpy and/or h5py not found")
+    endif()
   endif()
 endif(ENABLE_TESTS)
 

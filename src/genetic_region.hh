@@ -62,6 +62,12 @@ struct LevelGeometry
   //! Relative offset of unpadded patch in parent level cells (rh_TF.offset)
   int ox_rel = 0, oy_rel = 0, oz_rel = 0;
 
+  //! Optional output interior bounds in grid indices [out_beg, out_end) matching rh_Poisson.
+  //! When out_end_* == 0 (default), falls back to [0, n) on periodic grids or [pad, n - pad) on zoom grids.
+  size_t out_beg_x = 0, out_end_x = 0;
+  size_t out_beg_y = 0, out_end_y = 0;
+  size_t out_beg_z = 0, out_end_z = 0;
+
   //! Full periodic box length in Mpc/h
   double boxlength = 1.0;
   //! Cell spacing in Mpc/h: boxlength / 2^level
@@ -90,14 +96,22 @@ struct LevelGeometry
     i = tmp / ny;
   }
 
-  //! True if (i, j, k) lies inside the unpadded interior of this level
+  //! Output-valid interior index range [interior_beg, interior_end) along each axis
+  inline size_t interior_beg_x() const noexcept { return (out_end_x > 0) ? out_beg_x : (is_periodic ? 0 : pad_x); }
+  inline size_t interior_end_x() const noexcept { return (out_end_x > 0) ? out_end_x : (is_periodic ? nx : (nx - pad_x)); }
+  inline size_t interior_beg_y() const noexcept { return (out_end_y > 0) ? out_beg_y : (is_periodic ? 0 : pad_y); }
+  inline size_t interior_end_y() const noexcept { return (out_end_y > 0) ? out_end_y : (is_periodic ? ny : (ny - pad_y)); }
+  inline size_t interior_beg_z() const noexcept { return (out_end_z > 0) ? out_beg_z : (is_periodic ? 0 : pad_z); }
+  inline size_t interior_end_z() const noexcept { return (out_end_z > 0) ? out_end_z : (is_periodic ? nz : (nz - pad_z)); }
+
+  //! True if (i, j, k) lies inside the output-valid unpadded interior of this level
   inline bool is_interior(size_t i, size_t j, size_t k) const noexcept
   {
     if (is_periodic)
       return true;
-    return (i >= pad_x && i < nx - pad_x &&
-            j >= pad_y && j < ny - pad_y &&
-            k >= pad_z && k < nz - pad_z);
+    return (i >= interior_beg_x() && i < interior_end_x() &&
+            j >= interior_beg_y() && j < interior_end_y() &&
+            k >= interior_beg_z() && k < interior_end_z());
   }
 
   //! Wrap a fractional box coordinate into [0, 1)
@@ -151,10 +165,13 @@ struct LevelGeometry
   bool point_box_unshifted_to_cell(const std::array<double, 3> &x_box, size_t &i, size_t &j, size_t &k) const noexcept;
 };
 
-//! Build LevelGeometry list for levels levelmin_TF .. levelmax from MUSIC's refinement_hierarchy
+//! Build LevelGeometry list for levels levelmin_TF .. levelmax from MUSIC's refinement_hierarchy.
+//! If rh_Poisson is provided, refinement levels record the output-valid interior bounds of rh_Poisson
+//! inside the expanded/cubified rh_TF patch.
 std::vector<LevelGeometry> build_level_geometries(const refinement_hierarchy &rh_TF,
                                                   unsigned levelmin_TF,
-                                                  double boxlength);
+                                                  double boxlength,
+                                                  const refinement_hierarchy *rh_Poisson = nullptr);
 
 //! Parse [genetic] units = default | box | Mpc_h
 UnitMode parse_unit_mode(const std::string &str);

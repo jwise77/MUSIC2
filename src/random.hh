@@ -61,6 +61,9 @@ public:
 	virtual bool is_multiscale() const = 0;
 	virtual void fill_grid(int level, DensityGrid<real_t> &R) = 0;
 	virtual void initialize_for_grid_structure(const refinement_hierarchy &refh) = 0;
+	//! Optionally persist an externally modified white-noise field directly in the plugin's own backing store
+	//! (e.g., RNG_music disk-cached wnoise_%04d.bin). Returns true if persisted by the plugin.
+	virtual bool save_noise_override(int /*level*/, const DensityGrid<real_t> & /*R*/) { return false; }
 };
 
 struct RNG_plugin_creator
@@ -166,6 +169,17 @@ public:
 	template <typename array>
 	void set_noise_override(int ilevel, const array &A)
 	{
+		if (generator_->save_noise_override(ilevel, A))
+		{
+			auto it = noise_cache_.find(ilevel);
+			if (it != noise_cache_.end())
+			{
+				if (!it->second.fname.empty())
+					std::remove(it->second.fname.c_str());
+				noise_cache_.erase(it);
+			}
+			return;
+		}
 		cached_noise c{{A.nx_, A.ny_, A.nz_}, {A.ox_, A.oy_, A.oz_}, A.data_.size(), {}, {}, true};
 		if (cache_mode_ == "disk")
 		{

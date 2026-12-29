@@ -59,13 +59,15 @@ def sphere_mask_periodic(n, boxlength, center_box, radius_mpch):
     return (dx * dx + dy * dy + dz * dz) < (radius_mpch * radius_mpch)
 
 
-def highpass_fermi_variance(delta, mask, boxlength, filter_scale):
-    n = delta.shape[0]
+def highpass_fermi_variance(delta, mask, boxlength_or_dx, filter_scale, is_dx=False):
+    nx, ny, nz = delta.shape
+    dx = boxlength_or_dx if is_dx else (boxlength_or_dx / nx)
     k_cut = 2.0 * math.pi / filter_scale
     temp = 0.1 * k_cut
-    kx = np.fft.fftfreq(n, d=boxlength / n) * 2.0 * math.pi
-    kz = np.fft.rfftfreq(n, d=boxlength / n) * 2.0 * math.pi
-    KX, KY, KZ = np.meshgrid(kx, kx, kz, indexing="ij")
+    kx = np.fft.fftfreq(nx, d=dx) * 2.0 * math.pi
+    ky = np.fft.fftfreq(ny, d=dx) * 2.0 * math.pi
+    kz = np.fft.rfftfreq(nz, d=dx) * 2.0 * math.pi
+    KX, KY, KZ = np.meshgrid(kx, ky, kz, indexing="ij")
     kmag = np.sqrt(KX * KX + KY * KY + KZ * KZ)
     arg = np.clip((kmag - k_cut) / temp, -60.0, 60.0)
     H = 1.0 / (1.0 + np.exp(-arg))
@@ -121,7 +123,7 @@ filename        = out.hdf5
 
 
 def test_unigrid_regression_and_dry_run(music_bin, root):
-    print("[E2E 1/6] Unigrid baseline regression & dry_run...")
+    print("[E2E 1/7] Unigrid baseline regression & dry_run...")
     d0 = os.path.join(root, "uni_base")
     d1 = os.path.join(root, "uni_disabled")
     d2 = os.path.join(root, "uni_dryrun")
@@ -161,7 +163,7 @@ mod[0].target = 1.5
 
 
 def test_unigrid_linear_scalar_and_z0(music_bin, root):
-    print("[E2E 2/6] Unigrid simultaneous overdensity + linear_z0 + potential...")
+    print("[E2E 2/7] Unigrid simultaneous overdensity + linear_z0 + potential...")
     d0 = os.path.join(root, "uni_base")
     with h5py.File(os.path.join(d0, "out.hdf5"), "r") as f0:
         rho0 = load_generic_interior(f0, "level_005_DM_rho", 32)
@@ -224,7 +226,7 @@ mod[0].target = 1.686
 
 
 def test_unigrid_kinematic(music_bin, root):
-    print("[E2E 3/6] Unigrid kinematic modifications (vx, vy, Lz)...")
+    print("[E2E 3/7] Unigrid kinematic modifications (vx, vy, Lz)...")
     d = os.path.join(root, "uni_kin")
     os.makedirs(d)
     conf = BASE_UNIGRID + """
@@ -268,15 +270,15 @@ mod[2].target = 300.0
 
     mean_vx = float(np.mean(vx[mask]))
     mean_vy = float(np.mean(vy[mask]))
-    # Check FD4 vs spectral k-space gradient agreement (within a few percent on a coarse 32^3 grid)
-    assert abs(mean_vx) < 2.0, f"Realized HDF5 vx too far from 0: {mean_vx} km/s"
-    assert abs(mean_vy - 50.0) < 3.0, f"Realized HDF5 vy too far from 50: {mean_vy} km/s"
+    # Spectral velocity operator +i*k_d/k^2 matches unigrid fft_poisson_plugin::gradient to machine precision
+    assert abs(mean_vx) < 1e-3, f"Realized HDF5 vx too far from 0: {mean_vx} km/s"
+    assert abs(mean_vy - 50.0) < 1e-3, f"Realized HDF5 vy too far from 50: {mean_vy} km/s"
     mean_Lz = float(np.mean(dx[mask] * vy[mask] - dy[mask] * vx[mask]))
-    assert abs(mean_Lz - 300.0) < 30.0, f"Realized HDF5 Lz too far from 300: {mean_Lz} Mpc/h km/s"
+    assert abs(mean_Lz - 300.0) < 1e-2, f"Realized HDF5 Lz too far from 300: {mean_Lz} Mpc/h km/s"
 
 
 def test_unigrid_quadratic_variance(music_bin, root):
-    print("[E2E 4/6] Unigrid quadratic filtered variance at fixed overdensity...")
+    print("[E2E 4/7] Unigrid quadratic filtered variance at fixed overdensity...")
     d0 = os.path.join(root, "uni_base")
     with h5py.File(os.path.join(d0, "out.hdf5"), "r") as f0:
         rho0 = load_generic_interior(f0, "level_005_DM_rho", 32)
@@ -315,8 +317,39 @@ mod[1].filtering_scale = 8.0
     assert abs(var1 - 1.6 * var0) < 0.003 * (1.6 * var0), f"Realized HDF5 variance mismatch: got {var1}, expected {1.6 * var0}"
 
 
+def parse_poisson_level_geometry(log_text, level):
+    """Parse (offset_abs[3], size[3], shift_levelmin[3]) from MUSIC stdout '- Grid structure:' block."""
+    m_shift = re.search(r"Domain will be shifted by \(\s*([+-]?\d+)\s*,\s*([+-]?\d+)\s*,\s*([+-]?\d+)\s*\)", log_text)
+    shift = tuple(int(m_shift.group(i)) for i in (1, 2, 3)) if m_shift else (0, 0, 0)
+    m_g = re.search(r"-\s*Grid structure:(.*?)-------------------------------------------------------------------------------", log_text, re.S)
+    if not m_g:
+        raise RuntimeError("Could not locate '- Grid structure:' in MUSIC stdout")
+    pat = re.compile(
+        r"Level\s+(\d+)\s*:\s*offset\s*=\s*\(\s*([+-]?\d+)\s*,\s*([+-]?\d+)\s*,\s*([+-]?\d+)\s*\)\s*"
+        r"size\s*=\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)"
+    )
+    levels = {}
+    for m in pat.finditer(m_g.group(1)):
+        lvl = int(m.group(1))
+        rel_off = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
+        sz = (int(m.group(5)), int(m.group(6)), int(m.group(7)))
+        levels[lvl] = (rel_off, sz)
+    if level not in levels:
+        raise RuntimeError(f"Could not parse level {level} from Grid structure (found {sorted(levels.keys())})")
+    off_abs = [0, 0, 0]
+    for lvl in sorted(levels.keys()):
+        rel_off, sz = levels[lvl]
+        if lvl == min(levels.keys()):
+            off_abs = [0, 0, 0]
+        else:
+            off_abs = [2 * (off_abs[d] + rel_off[d]) for d in range(3)]
+        if lvl == level:
+            return tuple(off_abs), sz, shift
+    raise RuntimeError(f"Level {level} not reached")
+
+
 def test_multilevel_zoom_baryons_2lpt_pointfile(music_bin, root):
-    print("[E2E 5/6] Multi-level zoom (levels 5..7) with shift, point_file, variance, baryons & 2LPT...")
+    print("[E2E 5/7] Multi-level zoom (levels 5..7) with shift, point_file, quantitative HDF5 rho/vx/var, baryons & 2LPT...")
     # Write a point_file clustered around unshifted (0.28, 0.68, 0.42) to exercise non-zero shift_x/y/z
     pt_file = os.path.join(root, "halo_pts.txt")
     cx, cy, cz = 0.28, 0.68, 0.42
@@ -384,7 +417,7 @@ mod[1].target             = 1.0
 mod[2].region             = halo
 mod[2].quantity           = vx
 mod[2].type               = absolute
-mod[2].target             = 15.0
+mod[2].target             = 40.0
 mod[3].region             = halo
 mod[3].quantity           = variance
 mod[3].type               = relative
@@ -405,24 +438,91 @@ mod[3].filtering_scale    = 1.5
     _, v_target, v_after = mods[3]
     assert abs(v_after - v_target) <= 0.003 * abs(v_target), f"Zoom variance mod[3] mismatch: {mods[3]}"
     assert os.path.exists(os.path.join(d, "zoom_out.hdf5")), "Zoom HDF5 output was not written"
+
+    # Quantitative verification on realized level_007_DM_rho & level_007_DM_vx over the exact flagged halo mask
+    off7, sz7, shift5 = parse_poisson_level_geometry(out, 7)
+    L = 64.0
+    n7 = 1 << 7
+    rshift = tuple(-s / float(1 << 5) for s in shift5)
+    gi = (np.arange(sz7[0]) + off7[0] + 0.5) / n7
+    gj = (np.arange(sz7[1]) + off7[1] + 0.5) / n7
+    gk = (np.arange(sz7[2]) + off7[2] + 0.5) / n7
+    ux = (gi + rshift[0]) % 1.0
+    uy = (gj + rshift[1]) % 1.0
+    uz = (gk + rshift[2]) % 1.0
+    UX, UY, UZ = np.meshgrid(ux, uy, uz, indexing="ij")
+    dx_b = (UX - cx + 0.5) % 1.0 - 0.5
+    dy_b = (UY - cy + 0.5) % 1.0 - 0.5
+    dz_b = (UZ - cz + 0.5) % 1.0 - 0.5
+    # Exact convex_hull of the 3x3x3 cube [-0.015, 0.015]^3 dilated by 1 cell on level 7
+    core_mask = (np.abs(dx_b) <= 0.015 + 1e-11) & (np.abs(dy_b) <= 0.015 + 1e-11) & (np.abs(dz_b) <= 0.015 + 1e-11)
+    halo_mask = core_mask.copy()
+    for sx in (-1, 0, 1):
+        for sy in (-1, 0, 1):
+            for sz_i in (-1, 0, 1):
+                if sx == 0 and sy == 0 and sz_i == 0:
+                    continue
+                src_x = slice(max(0, -sx), sz7[0] - max(0, sx))
+                dst_x = slice(max(0, sx), sz7[0] - max(0, -sx))
+                src_y = slice(max(0, -sy), sz7[1] - max(0, sy))
+                dst_y = slice(max(0, sy), sz7[1] - max(0, -sy))
+                src_z = slice(max(0, -sz_i), sz7[2] - max(0, sz_i))
+                dst_z = slice(max(0, sz_i), sz7[2] - max(0, -sz_i))
+                halo_mask[dst_x, dst_y, dst_z] |= core_mask[src_x, src_y, src_z]
+
+    env_mask = ((dx_b * L) ** 2 + (dy_b * L) ** 2 + (dz_b * L) ** 2) < (4.5 ** 2)
+
     with h5py.File(os.path.join(d_base, "zoom_out.hdf5"), "r") as fb, h5py.File(os.path.join(d, "zoom_out.hdf5"), "r") as fz:
         assert "level_007_DM_rho" in fz and "level_007_BA_rho" in fz, "Expected both DM and baryon finest zoom grids"
         rho_dm_0 = fb["level_007_DM_rho"][4:-4, 4:-4, 4:-4]
         rho_dm_1 = fz["level_007_DM_rho"][4:-4, 4:-4, 4:-4]
         rho_ba_1 = fz["level_007_BA_rho"][4:-4, 4:-4, 4:-4]
+        vx_dm_1 = fz["level_007_DM_vx"][4:-4, 4:-4, 4:-4] * L
+        assert rho_dm_1.shape == sz7, f"Unexpected level_007 shape {rho_dm_1.shape} vs {sz7}"
         assert np.all(np.isfinite(rho_dm_1)), "Non-finite DM density in zoom output"
         assert np.all(np.isfinite(rho_ba_1)), "Non-finite baryon density in zoom output"
-        # Verify the genetic modification actually propagated into both DM and baryon zoom HDF5 grids
-        assert np.max(np.abs(rho_dm_1 - rho_dm_0)) > 1e-4, "Modified zoom DM density did not change from baseline"
-        # Check center-cube mean overdensity shifted in the expected direction relative to baseline
-        c = slice(rho_dm_1.shape[0] // 2 - 4, rho_dm_1.shape[0] // 2 + 4)
-        mean0 = float(np.mean(rho_dm_0[c, c, c]))
-        mean1 = float(np.mean(rho_dm_1[c, c, c]))
-        assert abs(mean1 - mean0) > 1e-4, "Center zoom DM overdensity did not reflect genetic modification"
+
+        # 1. Verify realized halo overdensity matches 1.4x baseline and env overdensity holds fixed
+        od_halo_0 = float(np.mean(rho_dm_0[halo_mask]))
+        od_halo_1 = float(np.mean(rho_dm_1[halo_mask]))
+        od_env_0 = float(np.mean(rho_dm_0[env_mask]))
+        od_env_1 = float(np.mean(rho_dm_1[env_mask]))
+        assert abs(od_halo_1 - 1.4 * od_halo_0) < 0.02 * abs(1.4 * od_halo_0), (
+            f"Zoom realized halo overdensity mismatch: got {od_halo_1}, expected {1.4 * od_halo_0}"
+        )
+        assert abs(od_env_1 - od_env_0) < 0.02 * max(1e-3, abs(od_env_0)), (
+            f"Zoom realized env overdensity drifted: {od_env_0} -> {od_env_1}"
+        )
+
+        # 2. Verify realized zoom velocity matches target 40.0 km/s within ~2.5% (regression guard for C1!)
+        vx_halo_1 = float(np.mean(vx_dm_1[halo_mask]))
+        assert abs(vx_halo_1 - 40.0) < 1.5, (
+            f"Zoom realized HDF5 level_007_DM_vx mismatch (C1 regression): got {vx_halo_1:.3f} km/s, target 40.0 km/s"
+        )
+
+        # 3. Verify realized small-scale high-pass variance over halo dropped to ~0.75x baseline
+        dx7 = L / n7
+        var_halo_0 = highpass_fermi_variance(rho_dm_0, halo_mask, dx7, 1.5, is_dx=True)
+        var_halo_1 = highpass_fermi_variance(rho_dm_1, halo_mask, dx7, 1.5, is_dx=True)
+        assert abs(var_halo_1 / var_halo_0 - 0.75) < 0.05, (
+            f"Zoom realized halo high-pass variance ratio mismatch: got {var_halo_1 / var_halo_0:.4f}, expected 0.75"
+        )
+
+    # Also verify [random] disk_cached=yes persistence & restart=yes reload (I3)
+    restart_conf = zoom_conf.replace("enabled            = yes", "enabled            = no").replace(
+        "seed[5]         = 11111", "restart         = yes\nseed[5]         = 11111"
+    ).replace("filename        = zoom_out.hdf5", "filename        = zoom_restart.hdf5")
+    run_music(music_bin, restart_conf, d)
+    with h5py.File(os.path.join(d, "zoom_out.hdf5"), "r") as fz, h5py.File(os.path.join(d, "zoom_restart.hdf5"), "r") as fr:
+        rho_orig = fz["level_007_DM_rho"][4:-4, 4:-4, 4:-4]
+        rho_rest = fr["level_007_DM_rho"][4:-4, 4:-4, 4:-4]
+        assert np.allclose(rho_orig, rho_rest, rtol=1e-6, atol=1e-7), (
+            "restart=yes did not reload genetically modified disk_cached wnoise_*.bin!"
+        )
 
 
-def test_panphasia_rejection(music_bin, root):
-    print("[E2E 6/6] Verify clean error when [random] generator = PANPHASIA...")
+def test_panphasia_and_validation_errors(music_bin, root):
+    print("[E2E 6/7] Verify clean errors for PANPHASIA, WhiteNoiseOnly, and unknown [genetic] keys...")
     d = os.path.join(root, "panphasia_err")
     os.makedirs(d)
     conf = BASE_UNIGRID.replace("seed[5]         = 12345",
@@ -440,6 +540,121 @@ mod[0].target = 1.2
     out = run_music(music_bin, conf, d, expect_ok=False)
     assert "generator = MUSIC" in out, f"Expected clear PANPHASIA error message, got:\n{out[-1000:]}"
 
+    # WhiteNoiseOnly + genetic enabled must fail cleanly (I2)
+    d_wno = os.path.join(root, "wno_err")
+    os.makedirs(d_wno)
+    conf_wno = BASE_UNIGRID.replace("use_2LPT        = no", "use_2LPT        = no\nWhiteNoiseOnly  = yes") + """
+[genetic]
+enabled = yes
+region[halo].type = sphere
+region[halo].center = 0.5, 0.5, 0.5
+region[halo].radius = 8.0
+mod[0].region = halo
+mod[0].quantity = overdensity
+mod[0].type = relative
+mod[0].target = 1.2
+"""
+    out_wno = run_music(music_bin, conf_wno, d_wno, expect_ok=False)
+    assert "WhiteNoiseOnly" in out_wno, f"Expected clear WhiteNoiseOnly error, got:\n{out_wno[-1000:]}"
+
+    # Unknown [genetic] key must fail cleanly (C6)
+    d_badkey = os.path.join(root, "badkey_err")
+    os.makedirs(d_badkey)
+    conf_badkey = BASE_UNIGRID + """
+[genetic]
+enabled = yes
+dry_run = yes
+region[halo].type = sphere
+region[halo].center = 0.5, 0.5, 0.5
+region[halo].radius = 8.0
+mod[1].region = halo
+mod[1].quantity = overdensity
+mod[1].type = relative
+mod[1].target = 1.2
+mod[1].filter_scale = 2.0
+"""
+    out_badkey = run_music(music_bin, conf_badkey, d_badkey, expect_ok=False)
+    assert "Unknown [genetic]" in out_badkey, f"Expected unknown key error, got:\n{out_badkey[-1000:]}"
+
+
+def test_noncontiguous_mod_and_4level_zoom_vx(music_bin, root):
+    print("[E2E 7/7] Non-contiguous mod[1] (no mod[0]) & 4-level zoom vx accuracy check (C1/C6)...")
+    d = os.path.join(root, "zoom4_run")
+    os.makedirs(d)
+    conf = """
+[setup]
+boxlength       = 64.0
+zstart          = 50.0
+levelmin        = 5
+levelmax        = 8
+padding         = 6
+overlap         = 4
+ref_center      = 0.5, 0.5, 0.5
+ref_extent      = 0.15, 0.15, 0.15
+align_top       = no
+baryons         = no
+use_2LPT        = no
+
+[cosmology]
+Omega_m         = 0.3089
+Omega_L         = 0.6911
+Omega_b         = 0.0486
+H0              = 67.74
+sigma_8         = 0.8159
+n_s             = 0.9667
+transfer        = eisenstein
+
+[random]
+seed[5]         = 55555
+seed[6]         = 66666
+seed[7]         = 77777
+seed[8]         = 88888
+
+[poisson]
+grad_order      = 4
+laplace_order   = 4
+
+[output]
+format          = generic
+filename        = zoom4_out.hdf5
+
+[genetic]
+enabled         = yes
+region[halo].type   = sphere
+region[halo].center = 0.5, 0.5, 0.5
+region[halo].radius = 1.5
+# Intentionally omit mod[0] to verify non-contiguous 1-indexed mod[1] works (C6)
+mod[1].region   = halo
+mod[1].quantity = vx
+mod[1].type     = absolute
+mod[1].target   = 60.0
+"""
+    out = run_music(music_bin, conf, d)
+    mods = parse_mod_summary(out)
+    assert 1 in mods, f"Non-contiguous mod[1] was skipped! Summary: {mods}"
+    assert abs(mods[1][2] - 60.0) < 1e-4, f"4-level zoom mod[1] log mismatch: {mods[1]}"
+
+    off8, sz8, shift5 = parse_poisson_level_geometry(out, 8)
+    L = 64.0
+    n8 = 1 << 8
+    rshift = tuple(-s / float(1 << 5) for s in shift5)
+    gi = (np.arange(sz8[0]) + off8[0] + 0.5) / n8
+    gj = (np.arange(sz8[1]) + off8[1] + 0.5) / n8
+    gk = (np.arange(sz8[2]) + off8[2] + 0.5) / n8
+    UX, UY, UZ = np.meshgrid((gi + rshift[0]) % 1.0, (gj + rshift[1]) % 1.0, (gk + rshift[2]) % 1.0, indexing="ij")
+    dx_m = ((UX - 0.5 + 0.5) % 1.0 - 0.5) * L
+    dy_m = ((UY - 0.5 + 0.5) % 1.0 - 0.5) * L
+    dz_m = ((UZ - 0.5 + 0.5) % 1.0 - 0.5) * L
+    mask8 = (dx_m ** 2 + dy_m ** 2 + dz_m ** 2) < (1.5 ** 2)
+
+    with h5py.File(os.path.join(d, "zoom4_out.hdf5"), "r") as f4:
+        vx8 = f4["level_008_DM_vx"][4:-4, 4:-4, 4:-4] * L
+    vx_mean = float(np.mean(vx8[mask8]))
+    # Previously failed at 46.88 km/s (-21.9% error) under C1; now must agree within ~3% (<= 2.0 km/s)!
+    assert abs(vx_mean - 60.0) < 2.0, (
+        f"4-level zoom realized HDF5 level_008_DM_vx mismatch (C1 regression): got {vx_mean:.3f} km/s, target 60.0 km/s"
+    )
+
 
 def main():
     if len(sys.argv) < 2:
@@ -453,8 +668,9 @@ def main():
         test_unigrid_kinematic(music_bin, root)
         test_unigrid_quadratic_variance(music_bin, root)
         test_multilevel_zoom_baryons_2lpt_pointfile(music_bin, root)
-        test_panphasia_rejection(music_bin, root)
-        print("ALL 6 GENETIC END-TO-END TESTS PASSED.")
+        test_panphasia_and_validation_errors(music_bin, root)
+        test_noncontiguous_mod_and_4level_zoom_vx(music_bin, root)
+        print("ALL 7 GENETIC END-TO-END TESTS PASSED.")
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

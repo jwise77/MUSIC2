@@ -76,6 +76,7 @@ public:
   }
 
   void fill_grid(int level, DensityGrid<real_t> &R);
+  bool save_noise_override(int ilevel, const DensityGrid<real_t> &A) override;
 };
 
 bool RNG_music::is_number(const std::string &s)
@@ -600,6 +601,52 @@ void RNG_music::fill_grid(int ilevel, DensityGrid<real_t> &A)
     delete mem_cache_[ilevel - levelmin_];
     mem_cache_[ilevel - levelmin_] = NULL;
   }
+}
+
+bool RNG_music::save_noise_override(int ilevel, const DensityGrid<real_t> &A)
+{
+  if (!initialized_)
+  {
+    music::elog.Print("Call to RNG_music::save_noise_override before call to RNG_music::initialize_for_grid_structure");
+    throw std::runtime_error("invalid call order for random number generator");
+  }
+
+  // Only persist directly when disk_cached_ is enabled (in-memory mem_cache_ is single-use in fill_grid,
+  // so non-disk-cached overrides stay in random_number_generator::noise_cache_ for multi-field reuse).
+  if (!disk_cached_)
+    return false;
+
+  char fname[128];
+  snprintf(fname, 128, "wnoise_%04d.bin", ilevel);
+  music::ulog.Print("Persisting modified white noise field to file '%s'...", fname);
+
+  const unsigned nx = static_cast<unsigned>(A.size(0));
+  const unsigned ny = static_cast<unsigned>(A.size(1));
+  const unsigned nz = static_cast<unsigned>(A.size(2));
+
+  std::ofstream ofs(fname, std::ios::binary | std::ios::trunc);
+  if (!ofs)
+    throw std::runtime_error(std::string("Could not open white noise file '") + fname + "' for writing");
+
+  ofs.write(reinterpret_cast<const char *>(&nx), sizeof(unsigned));
+  ofs.write(reinterpret_cast<const char *>(&ny), sizeof(unsigned));
+  ofs.write(reinterpret_cast<const char *>(&nz), sizeof(unsigned));
+
+  std::vector<real_t> slice(static_cast<size_t>(ny) * static_cast<size_t>(nz), static_cast<real_t>(0.0));
+  for (unsigned i = 0; i < nx; ++i)
+  {
+#pragma omp parallel for
+    for (unsigned j = 0; j < ny; ++j)
+      for (unsigned k = 0; k < nz; ++k)
+        slice[static_cast<size_t>(j) * nz + k] = A(i, j, k);
+
+    ofs.write(reinterpret_cast<const char *>(slice.data()), slice.size() * sizeof(real_t));
+  }
+  ofs.flush();
+  if (!ofs)
+    throw std::runtime_error(std::string("Failed while writing modified white noise file '") + fname + "'");
+  ofs.close();
+  return true;
 }
 
 namespace

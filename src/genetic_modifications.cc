@@ -11,6 +11,7 @@
 #include <cctype>
 #include <cmath>
 #include <iomanip>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
@@ -38,51 +39,13 @@ std::string trim_str(const std::string &s)
   return s.substr(first, last - first + 1);
 }
 
-//! Step index along axis `dir` by `step` cells, wrapping on periodic grids or returning false if out of bounds
-bool step_cell(const LevelGeometry &g,
-               size_t ix, size_t iy, size_t iz,
-               int dir, int step,
-               size_t &ox, size_t &oy, size_t &oz) noexcept
+inline SpectralOperator velocity_operator_for_axis(int dir) noexcept
 {
-  long c[3] = {static_cast<long>(ix), static_cast<long>(iy), static_cast<long>(iz)};
-  const long n[3] = {static_cast<long>(g.nx), static_cast<long>(g.ny), static_cast<long>(g.nz)};
-  c[dir] += step;
-  if (g.is_periodic)
-  {
-    c[dir] = ((c[dir] % n[dir]) + n[dir]) % n[dir];
-  }
-  else
-  {
-    if (c[dir] < 0 || c[dir] >= n[dir])
-      return false;
-  }
-  ox = static_cast<size_t>(c[0]);
-  oy = static_cast<size_t>(c[1]);
-  oz = static_cast<size_t>(c[2]);
-  return true;
-}
-
-//! Accumulate the 4th-order centered finite-difference gradient adjoint stencil into `cov`:
-//! For forward operator (grad_dir Psi)[i] = (Psi[i-2] - 8*Psi[i-1] + 8*Psi[i+1] - Psi[i+2]) / (12*dx),
-//! adds weight * (grad_dir)^T e_i into `cov`.
-void add_fd4_grad_adjoint_stencil(LevelField &cov,
-                                  const LevelGeometry &g,
-                                  size_t ix, size_t iy, size_t iz,
-                                  int dir,
-                                  double weight)
-{
-  const double a = weight / (12.0 * g.dx);
-  const double b = (2.0 * weight) / (3.0 * g.dx);
-
-  size_t tx = 0, ty = 0, tz = 0;
-  if (step_cell(g, ix, iy, iz, dir, -2, tx, ty, tz))
-    cov.real_at(tx, ty, tz) += static_cast<real_t>(a);
-  if (step_cell(g, ix, iy, iz, dir, -1, tx, ty, tz))
-    cov.real_at(tx, ty, tz) -= static_cast<real_t>(b);
-  if (step_cell(g, ix, iy, iz, dir, +1, tx, ty, tz))
-    cov.real_at(tx, ty, tz) += static_cast<real_t>(b);
-  if (step_cell(g, ix, iy, iz, dir, +2, tx, ty, tz))
-    cov.real_at(tx, ty, tz) -= static_cast<real_t>(a);
+  if (dir == 0)
+    return SpectralOperator::VelocityX;
+  if (dir == 1)
+    return SpectralOperator::VelocityY;
+  return SpectralOperator::VelocityZ;
 }
 
 //! Parse comma-separated [genetic]/calculate entries: "quantity@region" or "variance(scale)@region"
@@ -213,6 +176,11 @@ bool is_quadratic_quantity(QuantityType q) noexcept
   return q == QuantityType::Variance;
 }
 
+bool is_angular_momentum_quantity(QuantityType q) noexcept
+{
+  return q == QuantityType::Lx || q == QuantityType::Ly || q == QuantityType::Lz;
+}
+
 SpectralOperator spectral_operator_for_quantity(QuantityType q) noexcept
 {
   switch (q)
@@ -223,12 +191,16 @@ SpectralOperator spectral_operator_for_quantity(QuantityType q) noexcept
   case QuantityType::Potential:
     return SpectralOperator::Potential;
   case QuantityType::Vx:
+    return SpectralOperator::VelocityX;
   case QuantityType::Vy:
+    return SpectralOperator::VelocityY;
   case QuantityType::Vz:
+    return SpectralOperator::VelocityZ;
   case QuantityType::Lx:
   case QuantityType::Ly:
   case QuantityType::Lz:
-    return SpectralOperator::VelocityPot;
+    // Angular momentum combines two velocity components; handled via build_angular_momentum_covectors
+    return SpectralOperator::VelocityX;
   }
   return SpectralOperator::Identity;
 }
@@ -241,6 +213,61 @@ TargetType parse_target_type(const std::string &str)
   if (low == "absolute" || low == "abs")
     return TargetType::Absolute;
   throw std::runtime_error("Unknown genetic modification target type '" + str + "' (expected relative or absolute)");
+}
+
+std::vector<ModificationSpec> parse_genetic_modifications(const config_file &cf,
+                                                          UnitMode units,
+                                                          double boxlength)
+{
+  static const std::set<std::string> valid_global_keys = {
+      "enabled", "dry_run", "units", "linear_z0", "species",
+      "variance_steps", "variance_precision", "calculate"};
+  static const std::set<std::string> valid_mod_subkeys = {
+      "region", "quantity", "type", "target", "filtering_scale"};
+
+  std::set<size_t> mod_indices;
+  for (const std::string &key : cf.get_keys_in_section("genetic"))
+  {
+    if (key.compare(0, 4, "mod[") == 0)
+    {
+      const size_t rb = key.find("].");
+      if (rb == std::string::npos || rb <= 4 || rb + 2 >= key.size())
+        throw std::runtime_error("Malformed [genetic] modification key: '" + key + "'");
+      const std::string idx_str = key.substr(4, rb - 4);
+      if (idx_str.empty() || !std::all_of(idx_str.begin(), idx_str.end(),
+                                          [](unsigned char c) { return std::isdigit(c) != 0; }))
+        throw std::runtime_error("Non-negative integer modification index required in [genetic]/" + key);
+      const size_t idx = std::stoull(idx_str);
+      const std::string subkey = key.substr(rb + 2);
+      if (valid_mod_subkeys.find(subkey) == valid_mod_subkeys.end())
+        throw std::runtime_error("Unknown [genetic] modification key: '" + key + "'");
+      mod_indices.insert(idx);
+    }
+    else if (key.compare(0, 7, "region[") != 0 && valid_global_keys.find(key) == valid_global_keys.end())
+    {
+      throw std::runtime_error("Unknown [genetic] configuration key: '" + key + "'");
+    }
+  }
+
+  std::vector<ModificationSpec> mods;
+  mods.reserve(mod_indices.size());
+  for (size_t i : mod_indices)
+  {
+    const std::string prefix = "mod[" + std::to_string(i) + "].";
+    ModificationSpec ms;
+    ms.index = i;
+    ms.region_name = trim_str(cf.get_value<std::string>("genetic", prefix + "region"));
+    ms.quantity = parse_quantity_type(cf.get_value<std::string>("genetic", prefix + "quantity"));
+    ms.target_type = parse_target_type(cf.get_value<std::string>("genetic", prefix + "type"));
+    ms.target_value = cf.get_value<double>("genetic", prefix + "target");
+    if (cf.contains_key("genetic", prefix + "filtering_scale"))
+    {
+      ms.filtering_scale_mpch = convert_size_to_mpch(cf.get_value<double>("genetic", prefix + "filtering_scale"),
+                                                     units, boxlength);
+    }
+    mods.push_back(ms);
+  }
+  return mods;
 }
 
 // ============================================================================
@@ -275,6 +302,9 @@ LevelField build_linear_localization_covector(const LevelGeometry &finest_geom,
     break;
   }
   case QuantityType::Potential:
+  case QuantityType::Vx:
+  case QuantityType::Vy:
+  case QuantityType::Vz:
   {
     for (size_t idx : cells)
     {
@@ -284,47 +314,59 @@ LevelField build_linear_localization_covector(const LevelGeometry &finest_geom,
     }
     break;
   }
-  case QuantityType::Vx:
-  case QuantityType::Vy:
-  case QuantityType::Vz:
-  {
-    const int dir = (q == QuantityType::Vx) ? 0 : ((q == QuantityType::Vy) ? 1 : 2);
-    for (size_t idx : cells)
-    {
-      size_t ix = 0, iy = 0, iz = 0;
-      finest_geom.coords_from_linear_index(idx, ix, iy, iz);
-      add_fd4_grad_adjoint_stencil(cov, finest_geom, ix, iy, iz, dir, inv_n);
-    }
-    break;
-  }
   case QuantityType::Lx:
   case QuantityType::Ly:
   case QuantityType::Lz:
-  {
-    const int dir = (q == QuantityType::Lx) ? 0 : ((q == QuantityType::Ly) ? 1 : 2);
-    const int dir1 = (dir + 1) % 3;
-    const int dir2 = (dir + 2) % 3;
-    const auto qcenter = region.wrapped_centroid_mpch(finest_level_idx, finest_geom);
-
-    for (size_t idx : cells)
-    {
-      size_t ix = 0, iy = 0, iz = 0;
-      finest_geom.coords_from_linear_index(idx, ix, iy, iz);
-      const auto qpos = finest_geom.cell_center_mpch_unshifted(ix, iy, iz);
-      const double dq1 = finest_geom.wrapped_delta_mpch(qpos[dir1], qcenter[dir1]);
-      const double dq2 = finest_geom.wrapped_delta_mpch(qpos[dir2], qcenter[dir2]);
-
-      // L_dir = < dq_{dir+1} * v_{dir+2} - dq_{dir+2} * v_{dir+1} >
-      add_fd4_grad_adjoint_stencil(cov, finest_geom, ix, iy, iz, dir2, +dq1 * inv_n);
-      add_fd4_grad_adjoint_stencil(cov, finest_geom, ix, iy, iz, dir1, -dq2 * inv_n);
-    }
-    break;
-  }
+    throw std::runtime_error("Internal error: build_linear_localization_covector called for angular momentum; use build_angular_momentum_covectors");
   case QuantityType::Variance:
     throw std::runtime_error("Internal error: build_linear_localization_covector called for quadratic quantity Variance");
   }
 
   return cov;
+}
+
+void build_angular_momentum_covectors(const LevelGeometry &finest_geom,
+                                      const FlaggedRegion &region,
+                                      size_t finest_level_idx,
+                                      QuantityType q,
+                                      LevelField &cov_pos,
+                                      SpectralOperator &op_pos,
+                                      LevelField &cov_neg,
+                                      SpectralOperator &op_neg)
+{
+  if (!is_angular_momentum_quantity(q))
+    throw std::runtime_error("Internal error: build_angular_momentum_covectors called for non-angular-momentum quantity");
+
+  const auto &cells = region.flagged_cells[finest_level_idx];
+  if (cells.empty())
+    throw std::runtime_error("Region '" + region.name + "' has no flagged cells on the finest level");
+
+  const int dir = (q == QuantityType::Lx) ? 0 : ((q == QuantityType::Ly) ? 1 : 2);
+  const int dir1 = (dir + 1) % 3;
+  const int dir2 = (dir + 2) % 3;
+  op_pos = velocity_operator_for_axis(dir2);
+  op_neg = velocity_operator_for_axis(dir1);
+
+  cov_pos = LevelField(finest_geom);
+  cov_neg = LevelField(finest_geom);
+  cov_pos.zero();
+  cov_neg.zero();
+
+  const double inv_n = 1.0 / static_cast<double>(cells.size());
+  const auto qcenter = region.wrapped_centroid_mpch(finest_level_idx, finest_geom);
+
+  for (size_t idx : cells)
+  {
+    size_t ix = 0, iy = 0, iz = 0;
+    finest_geom.coords_from_linear_index(idx, ix, iy, iz);
+    const auto qpos = finest_geom.cell_center_mpch_unshifted(ix, iy, iz);
+    const double dq1 = finest_geom.wrapped_delta_mpch(qpos[dir1], qcenter[dir1]);
+    const double dq2 = finest_geom.wrapped_delta_mpch(qpos[dir2], qcenter[dir2]);
+
+    // L_dir = < dq_{dir+1} * v_{dir+2} - dq_{dir+2} * v_{dir+1} >
+    cov_pos.real_at(ix, iy, iz) += static_cast<real_t>(+dq1 * inv_n);
+    cov_neg.real_at(ix, iy, iz) += static_cast<real_t>(-dq2 * inv_n);
+  }
 }
 
 double highpass_fermi_filter(double k_mpch, double k_cut_mpch) noexcept
@@ -424,12 +466,11 @@ double GeneticSolver::evaluate_observable(const MultiLevelField &wnoise,
     throw std::runtime_error("Unknown genetic region '" + region_name + "'");
 
   const size_t finest_idx = ctx.num_levels() - 1;
-  const SpectralOperator op = spectral_operator_for_quantity(q);
-  const MultiLevelField field = forward_field_from_wnoise(ctx, wnoise, op);
 
   if (q == QuantityType::Variance)
   {
-    LevelField dummy(ctx.levels[finest_idx]);
+    const MultiLevelField field = forward_field_from_wnoise(ctx, wnoise, SpectralOperator::Identity);
+    LevelField dummy(ctx.levels[finest_idx], ctx.plan_cache);
     const double var_scale = overdensity_scale * overdensity_scale;
     return apply_filtered_variance_operator(field.levels[finest_idx],
                                             it->second.flagged_cells[finest_idx],
@@ -437,8 +478,22 @@ double GeneticSolver::evaluate_observable(const MultiLevelField &wnoise,
                                             var_scale,
                                             dummy);
   }
+  else if (is_angular_momentum_quantity(q))
+  {
+    LevelField cov_pos, cov_neg;
+    SpectralOperator op_pos = SpectralOperator::VelocityX;
+    SpectralOperator op_neg = SpectralOperator::VelocityY;
+    build_angular_momentum_covectors(ctx.levels[finest_idx], it->second, finest_idx, q,
+                                     cov_pos, op_pos, cov_neg, op_neg);
+    const MultiLevelField f_pos = forward_field_from_wnoise(ctx, wnoise, op_pos);
+    const MultiLevelField f_neg = forward_field_from_wnoise(ctx, wnoise, op_neg);
+    return cov_pos.inner_product(f_pos.levels[finest_idx]) +
+           cov_neg.inner_product(f_neg.levels[finest_idx]);
+  }
   else
   {
+    const SpectralOperator op = spectral_operator_for_quantity(q);
+    const MultiLevelField field = forward_field_from_wnoise(ctx, wnoise, op);
     const double lin_scale = (q == QuantityType::Overdensity) ? overdensity_scale : 1.0;
     const LevelField loc_cov = build_linear_localization_covector(ctx.levels[finest_idx],
                                                                   it->second,
@@ -533,6 +588,11 @@ SolveSummary GeneticSolver::solve(MultiLevelField &wnoise,
   std::vector<double> y_ortho(nlin, 0.0);
   std::vector<double> d_ortho(nlin, 0.0);
 
+  constexpr bool is_single = (sizeof(real_t) == sizeof(float));
+  constexpr double mgs_rel_tol = is_single ? 1e-5 : 1e-12;
+  constexpr double grad_zero_tol = is_single ? 1e-7 : 1e-15;
+  constexpr double var_abs_floor = is_single ? 1e-7 : 1e-15;
+
   for (size_t a = 0; a < nlin; ++a)
   {
     const size_t mi = lin_indices[a];
@@ -540,10 +600,28 @@ SolveSummary GeneticSolver::solve(MultiLevelField &wnoise,
     const auto &reg = regions.at(ms.region_name);
     const double lin_scale = (ms.quantity == QuantityType::Overdensity) ? overdensity_scale : 1.0;
 
-    LevelField loc_cov = build_linear_localization_covector(ctx.levels[finest_idx], reg, finest_idx,
-                                                            ms.quantity, lin_scale);
-    MultiLevelField c_u = adjoint_finest_covector_to_independent_wnoise(ctx, loc_cov,
-                                                                        spectral_operator_for_quantity(ms.quantity));
+    MultiLevelField c_u(ctx);
+    if (is_angular_momentum_quantity(ms.quantity))
+    {
+      LevelField cov_pos, cov_neg;
+      SpectralOperator op_pos = SpectralOperator::VelocityX;
+      SpectralOperator op_neg = SpectralOperator::VelocityY;
+      build_angular_momentum_covectors(ctx.levels[finest_idx], reg, finest_idx, ms.quantity,
+                                       cov_pos, op_pos, cov_neg, op_neg);
+      cov_pos.plan_cache = ctx.plan_cache;
+      cov_neg.plan_cache = ctx.plan_cache;
+      c_u = adjoint_finest_covector_to_independent_wnoise(ctx, cov_pos, op_pos);
+      const MultiLevelField c_u_neg = adjoint_finest_covector_to_independent_wnoise(ctx, cov_neg, op_neg);
+      c_u.add_scaled(c_u_neg, 1.0);
+    }
+    else
+    {
+      LevelField loc_cov = build_linear_localization_covector(ctx.levels[finest_idx], reg, finest_idx,
+                                                              ms.quantity, lin_scale);
+      loc_cov.plan_cache = ctx.plan_cache;
+      c_u = adjoint_finest_covector_to_independent_wnoise(ctx, loc_cov,
+                                                          spectral_operator_for_quantity(ms.quantity));
+    }
 
     const double orig_norm = std::sqrt(c_u.norm2());
     double y_cur = summary.mod_results[mi].before_value;
@@ -559,7 +637,7 @@ SolveSummary GeneticSolver::solve(MultiLevelField &wnoise,
     }
 
     const double norm = std::sqrt(c_u.norm2());
-    if (orig_norm == 0.0 || norm <= 1e-12 * orig_norm)
+    if (orig_norm == 0.0 || norm <= mgs_rel_tol * orig_norm)
     {
       throw std::runtime_error("Linear modification mod[" + std::to_string(ms.index) + "] (" +
                                quantity_to_string(ms.quantity) + " on '" + ms.region_name +
@@ -609,7 +687,7 @@ SolveSummary GeneticSolver::solve(MultiLevelField &wnoise,
       const double next_target = start_var + (target_var - start_var) * static_cast<double>(step + 1) / static_cast<double>(n_steps);
 
       const MultiLevelField delta_hier = forward_field_from_wnoise(ctx, field_w, SpectralOperator::Identity);
-      LevelField q_delta(ctx.levels[finest_idx]);
+      LevelField q_delta(ctx.levels[finest_idx], ctx.plan_cache);
       const double cur_var = apply_filtered_variance_operator(delta_hier.levels[finest_idx],
                                                               flagged,
                                                               ms.filtering_scale_mpch,
@@ -629,7 +707,7 @@ SolveSummary GeneticSolver::solve(MultiLevelField &wnoise,
       }
 
       const double norm_perp = std::sqrt(q_u.norm2());
-      if (norm_perp < 1e-15)
+      if (norm_perp < grad_zero_tol)
         throw std::runtime_error("Quadratic variance gradient on mod[" + std::to_string(ms.index) +
                                  "] is zero or completely constrained by linear modifications");
 
@@ -689,7 +767,7 @@ SolveSummary GeneticSolver::solve(MultiLevelField &wnoise,
     const double achieved_pilot = run_quad_iterations(test_w, ms, target_var, init_steps, pilot_dchi2);
 
     const double err = std::fabs(achieved_pilot - target_var);
-    const double tol = std::max(1e-15, std::fabs(target_var) * variance_precision);
+    const double tol = std::max(var_abs_floor, std::fabs(target_var) * variance_precision);
 
     if (err <= tol)
     {
@@ -743,8 +821,9 @@ SolveSummary GeneticSolver::solve(MultiLevelField &wnoise,
 
 ModificationManager::ModificationManager(const config_file &cf,
                                          const cosmology::calculator &cosmo_calc,
-                                         const refinement_hierarchy &rh_TF)
-    : cf_(cf), cosmo_calc_(cosmo_calc), rh_TF_(rh_TF)
+                                         const refinement_hierarchy &rh_TF,
+                                         const refinement_hierarchy &rh_Poisson)
+    : cf_(cf), cosmo_calc_(cosmo_calc), rh_TF_(rh_TF), rh_Poisson_(rh_Poisson)
 {
   parse_config();
 }
@@ -812,7 +891,18 @@ void ModificationManager::parse_config()
   const double sqrtpnorm = std::sqrt(pnorm);
   const double nspec = cosmo_calc_.cosmo_param_["n_s"];
   const transfer_function_plugin *ptf = cosmo_calc_.transfer_function_.get();
+  const double vfact_eff = (ptf->tf_velocity_units() && do_baryons) ? 1.0 : vfact;
   const tf_type sp_tf = species_tf_;
+  tf_type vel_sp_tf = sp_tf;
+  if (ptf->tf_has_velocities())
+  {
+    if (sp_tf == delta_cdm)
+      vel_sp_tf = theta_cdm;
+    else if (sp_tf == delta_baryon)
+      vel_sp_tf = theta_baryon;
+    else
+      vel_sp_tf = theta_matter;
+  }
 
   auto tf_func = [ptf, sqrtpnorm, nspec, sp_tf](double k_mpch) -> double
   {
@@ -820,11 +910,17 @@ void ModificationManager::parse_config()
       return 0.0;
     return sqrtpnorm * std::pow(k_mpch, 0.5 * nspec) * ptf->compute(k_mpch, sp_tf);
   };
+  auto vel_tf_func = [ptf, sqrtpnorm, nspec, vel_sp_tf](double k_mpch) -> double
+  {
+    if (k_mpch <= 0.0)
+      return 0.0;
+    return sqrtpnorm * std::pow(k_mpch, 0.5 * nspec) * ptf->compute(k_mpch, vel_sp_tf);
+  };
 
-  auto level_geoms = build_level_geometries(rh_TF_, levelmin_TF_, boxlength);
-  ctx_ = std::make_unique<GeneticHierarchyContext>(std::move(level_geoms), tf_func, pot_prefac, vfact);
+  auto level_geoms = build_level_geometries(rh_TF_, levelmin_TF_, boxlength, &rh_Poisson_);
+  ctx_ = std::make_unique<GeneticHierarchyContext>(std::move(level_geoms), tf_func, pot_prefac, vfact_eff, vel_tf_func);
 
-  // Parse and build flagged regions
+  // Parse and build flagged regions (physical vfact is used for 6-column point-file back-drifting)
   auto region_specs = parse_genetic_regions(cf_, units_, boxlength);
   for (const auto &kv : region_specs)
   {
@@ -837,26 +933,21 @@ void ModificationManager::parse_config()
     diagnostics_ = parse_calculate_list(cf_.get_value<std::string>("genetic", "calculate"), units_, boxlength);
   }
 
-  // Parse indexed modifications mod[0], mod[1], ...
-  for (size_t i = 0;; ++i)
-  {
-    const std::string prefix = "mod[" + std::to_string(i) + "].";
-    if (!cf_.contains_key("genetic", prefix + "quantity") &&
-        !cf_.contains_key("genetic", prefix + "region"))
-      break;
+  // Parse and strictly validate all [genetic] global keys and indexed mod[<idx>].* entries
+  mods_ = parse_genetic_modifications(cf_, units_, boxlength);
 
-    ModificationSpec ms;
-    ms.index = i;
-    ms.region_name = trim_str(cf_.get_value<std::string>("genetic", prefix + "region"));
-    ms.quantity = parse_quantity_type(cf_.get_value<std::string>("genetic", prefix + "quantity"));
-    ms.target_type = parse_target_type(cf_.get_value<std::string>("genetic", prefix + "type"));
-    ms.target_value = cf_.get_value<double>("genetic", prefix + "target");
-    if (cf_.contains_key("genetic", prefix + "filtering_scale"))
+  // Warn if [setup] zero_zoom_velocity = yes is active alongside velocity modifications
+  if (cf_.get_value_safe<bool>("setup", "zero_zoom_velocity", false))
+  {
+    const bool has_vel_mod = std::any_of(mods_.begin(), mods_.end(), [](const ModificationSpec &ms) {
+      return ms.quantity == QuantityType::Vx || ms.quantity == QuantityType::Vy || ms.quantity == QuantityType::Vz;
+    });
+    if (has_vel_mod)
     {
-      ms.filtering_scale_mpch = convert_size_to_mpch(cf_.get_value<double>("genetic", prefix + "filtering_scale"),
-                                                     units_, boxlength);
+      music::wlog << "WARNING [genetic]: [setup] zero_zoom_velocity = yes is enabled alongside velocity "
+                  << "modifications (vx/vy/vz); MUSIC2 subtracts the finest-grid mean velocity after "
+                  << "genetic modification, which will shift realized velocity targets." << std::endl;
     }
-    mods_.push_back(ms);
   }
 }
 
@@ -985,7 +1076,8 @@ void ModificationManager::print_summary() const
   music::ilog << "   Delta chi^2 (quadratic) = " << std::setprecision(6) << summary_.delta_chi2_quadratic << std::endl;
   music::ilog << "   Delta chi^2 (total)     = " << std::setprecision(6) << summary_.delta_chi2_total << std::endl;
   music::ilog << "   Base-grid chi^2         = " << summary_.chi2_base_before << " -> " << summary_.chi2_base_after
-              << " (total d.o.f. = " << summary_.num_dof << ")" << std::endl;
+              << " (base d.o.f. = " << ctx_->levels[0].num_cells()
+              << ", total hierarchy d.o.f. = " << summary_.num_dof << ")" << std::endl;
   music::ilog << "-------------------------------------------------------------------------------" << std::endl;
 }
 

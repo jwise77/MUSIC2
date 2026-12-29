@@ -22,24 +22,32 @@ namespace genetic
 //! Spectral operator applied on each level during forward density / potential / velocity evaluation
 enum class SpectralOperator
 {
-  Identity,       //!< Overdensity delta(k)
-  Potential,      //!< Dimensionless Newtonian potential Phi(k)/c^2 = -prefac * delta(k) / k^2
-  VelocityPot     //!< Rescaled 1LPT velocity potential Psi(k) = +vfact * delta(k) / k^2 (v = +grad Psi)
+  Identity,   //!< Overdensity delta(k)
+  Potential,  //!< Dimensionless Newtonian potential Phi(k)/c^2 = -prefac * delta(k) / k^2
+  VelocityX,  //!< Linear 1LPT velocity vx(k) = +i * kx * vfact * theta(k) / k^2
+  VelocityY,  //!< Linear 1LPT velocity vy(k) = +i * ky * vfact * theta(k) / k^2
+  VelocityZ   //!< Linear 1LPT velocity vz(k) = +i * kz * vfact * theta(k) / k^2
 };
+
+//! Opaque RAII cache of multi-threaded FFTW plans shared across a GeneticHierarchyContext and its LevelFields
+struct FftPlanCache;
 
 //! Holds per-level FFTW plans and grid geometries shared across multi-level genetic fields
 class GeneticHierarchyContext
 {
 public:
   std::vector<LevelGeometry> levels;
-  std::function<double(double)> transfer_fn; //!< Returns Tk(k) = sqrt(pnorm)*k^(ns/2)*T(k) for k in h/Mpc (0 at k=0)
-  double potential_prefac = 0.0;             //!< 1.5 * Omega_m0 / a * (100 / c_km_s)^2 in (h/Mpc)^2
-  double vfact = 0.0;                        //!< f(a) * a * H(a) / h in km/s / (h^-1 Mpc)
+  std::function<double(double)> transfer_fn;          //!< Density Tk(k) = sqrt(pnorm)*k^(ns/2)*T_delta(k) for k in h/Mpc (0 at k=0)
+  std::function<double(double)> velocity_transfer_fn; //!< Optional velocity Tk(k) (defaults to transfer_fn if empty)
+  double potential_prefac = 0.0;                      //!< 1.5 * Omega_m0 / a * (100 / c_km_s)^2 in (h/Mpc)^2
+  double vfact = 0.0;                                 //!< Effective velocity factor matching MUSIC2 main.cc
+  std::shared_ptr<const FftPlanCache> plan_cache;     //!< Shared pre-built multi-threaded FFTW plans
 
   GeneticHierarchyContext(std::vector<LevelGeometry> levels_in,
                           std::function<double(double)> tf_in,
                           double potential_prefac_in,
-                          double vfact_in);
+                          double vfact_in,
+                          std::function<double(double)> vel_tf_in = {});
 
   size_t num_levels() const noexcept { return levels.size(); }
 
@@ -55,11 +63,13 @@ class LevelField
 {
 public:
   const LevelGeometry *geom = nullptr;
+  std::shared_ptr<const FftPlanCache> plan_cache;
   std::vector<real_t> data; //!< Size nx * ny * nzp (real space or complex_t r2c view)
   bool is_fourier = false;
 
   LevelField() = default;
-  explicit LevelField(const LevelGeometry &g);
+  explicit LevelField(const LevelGeometry &g,
+                      std::shared_ptr<const FftPlanCache> plans = nullptr);
 
   void zero();
   void copy_from_density_grid(const DensityGrid<real_t> &g);
@@ -103,9 +113,11 @@ public:
   //! In-place scalar multiply
   void scale(double factor);
 
-  //! Apply isotropic transfer amplitude T_unitary(k) = (2*pi / dx)^(3/2) * Tk(k) and optional spectral operator
+  //! Apply isotropic transfer amplitude T_unitary(k) = (2*pi / dx)^(3/2) * Tk(k) and optional spectral operator.
+  //! Set is_adjoint = true for reverse-mode adjoint propagation (conjugates anti-Hermitian +i*k_d velocity operators).
   void apply_transfer_and_operator(const GeneticHierarchyContext &ctx,
-                                   SpectralOperator op = SpectralOperator::Identity);
+                                   SpectralOperator op = SpectralOperator::Identity,
+                                   bool is_adjoint = false);
 
   //! Apply an isotropic k-space filter f(k_mpch) in Fourier space
   void apply_isotropic_filter(const std::function<double(double)> &filter_fn);
@@ -153,11 +165,14 @@ void apply_wnoise_meyer_splice_adjoint(const GeneticHierarchyContext &ctx,
 
 //! Exact MUSIC2 density coarse-to-fine Meyer splice (matching densities.cc fft_interpolate):
 //! Combines coarse_d (level m-1) and fine_d_raw (level m) into out_d (level m, real space).
+//! When detrend_linear = true (for long-range 1/k^2 Potential fields), subtracts the separable 3D
+//! face-to-face linear ramp from the coarse cutout prior to periodic FFT and adds it analytically on the fine grid.
 void apply_density_meyer_splice(const GeneticHierarchyContext &ctx,
                                 size_t m,
                                 const LevelField &coarse_d,
                                 const LevelField &fine_d_raw,
-                                LevelField &out_d);
+                                LevelField &out_d,
+                                bool detrend_linear = false);
 
 //! Exact adjoint of density Meyer splice (fft_interpolate) on level m:
 //! Given adjoint p_m (level m), sets out_fine_raw_grad = D_fine^T(p_m) on level m and
@@ -166,7 +181,8 @@ void apply_density_meyer_splice_adjoint(const GeneticHierarchyContext &ctx,
                                         size_t m,
                                         const LevelField &p_m,
                                         LevelField &out_fine_raw_grad,
-                                        LevelField &out_coarse_grad);
+                                        LevelField &out_coarse_grad,
+                                        bool detrend_linear = false);
 
 //! Forward operator: given full MUSIC2 white-noise hierarchy w = (w_0, ..., w_{L-1}),
 //! produces the spliced composite field (delta, Phi/c^2, or Psi) on all levels, matching GenerateDensityHierarchy.

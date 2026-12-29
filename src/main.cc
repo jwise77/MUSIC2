@@ -625,6 +625,14 @@ int main(int argc, const char *argv[])
 	//------------------------------------------------------------------------------
 	if (cf.get_value_safe<bool>("setup", "WhiteNoiseOnly", false))
 	{
+		if (cf.get_value_safe<bool>("genetic", "enabled", false))
+		{
+			music::elog << "Cannot combine [setup] WhiteNoiseOnly = yes with [genetic] enabled = yes "
+			            << "(WhiteNoiseOnly skips cosmology and transfer functions required by genetic modifications)." << std::endl;
+			if (CONFIG::FFTW_threads_ok)
+				FFTW_API(cleanup_threads)();
+			return 1;
+		}
 		int status = run_white_noise_only(cf);
 		if (CONFIG::FFTW_threads_ok)
 			FFTW_API(cleanup_threads)();
@@ -741,8 +749,10 @@ int main(int argc, const char *argv[])
 	//------------------------------------------------------------------------------
 	if (do_genetic)
 	{
-		genetic::ModificationManager gm(cf, *the_cosmo_calc, rh_TF);
-		gm.apply(rand);
+		{
+			genetic::ModificationManager gm(cf, *the_cosmo_calc, rh_TF, rh_Poisson);
+			gm.apply(rand);
+		}
 		if (genetic_dry_run)
 		{
 			if (CONFIG::FFTW_threads_ok)

@@ -15,7 +15,10 @@ Genetic modifications alter targeted physical properties of a selected Lagrangia
    - Total $\Delta\chi^2$ is computed exactly for both linear and quadratic steps.
 3. **Automatic Downstream Compatibility**: Because the shared primordial white-noise field is modified prior to `GenerateDensityHierarchy`, **1LPT, 2LPT, distinct CDM and baryon transfer functions, `patch_lowk_correction`, and all MUSIC2 output plugins** (Enzo, Pasta, Gadget, RAMSES/grafic2, Arepo, SWIFT, etc.) inherit the modified field automatically.
 
-> **Current requirement:** Genetic modifications require `[random] generator = MUSIC` (the default). Using `[random] generator = PANPHASIA` with `[genetic] enabled = yes` raises a descriptive error.
+> **Current requirements & notes:**
+> - Genetic modifications require `[random] generator = MUSIC` (the default). Using `[random] generator = PANPHASIA` or `[setup] WhiteNoiseOnly = yes` with `[genetic] enabled = yes` raises a descriptive error.
+> - When `[random] disk_cached = yes` (default for `MUSIC`), modified white-noise fields are persisted directly to `wnoise_%04d.bin` so `[random] restart = yes` reloads the modified hierarchy cleanly without holding all levels in RAM.
+> - Combining `[setup] zero_zoom_velocity = yes` with `vx`/`vy`/`vz` modifications logs a warning because MUSIC2 subtracts the finest-grid mean velocity after genetic modification.
 
 ---
 
@@ -25,8 +28,8 @@ Genetic modifications alter targeted physical properties of a selected Lagrangia
 | :--- | :--- | :--- | :--- |
 | `overdensity` (alias `delta`) | Linear | Mean linear overdensity $\langle \delta \rangle$ over flagged cells | Dimensionless at $z_{\rm start}$ (or linearly extrapolated to $z=0$ when `linear_z0 = yes`) |
 | `potential` (alias `phi`) | Linear | Mean dimensionless Newtonian potential $\langle \Phi / c^2 \rangle$, where $\Phi(\mathbf{k})/c^2 = -\frac{3}{2}\Omega_{m,0} a_{\rm start}^{-1} (H_0/(h c))^2 \delta(\mathbf{k}) / k^2$ | Dimensionless ($\Phi / c^2$) at $z_{\rm start}$ |
-| `vx`, `vy`, `vz` | Linear | Mean linear 1LPT peculiar velocity component $\langle v_d \rangle$ using 4th-order centered finite differences of $\Psi(\mathbf{k}) = +v_{\rm fact}\,\delta(\mathbf{k})/k^2$ | $\mathrm{km\,s^{-1}}$ at $z_{\rm start}$ |
-| `Lx`, `Ly`, `Lz` | Linear | Mean specific Lagrangian angular momentum $\langle [(\mathbf{q} - \bar{\mathbf{q}}) \times \mathbf{v}_{\rm 1LPT}]_d \rangle$ with periodic-wrapped centroid $\bar{\mathbf{q}}$ | $h^{-1}\,\mathrm{Mpc}\cdot\mathrm{km\,s^{-1}}$ at $z_{\rm start}$ |
+| `vx`, `vy`, `vz` | Linear | Mean linear 1LPT peculiar velocity component $\langle v_d \rangle$ evaluated via direct per-axis spectral operators $v_d(\mathbf{k}) = +i k_d v_{\rm fact}\,\theta(\mathbf{k})/k^2$ (using distinct velocity transfer functions $\theta_*$ and `tf_velocity_units()` scaling when provided by the transfer plugin) | $\mathrm{km\,s^{-1}}$ at $z_{\rm start}$ |
+| `Lx`, `Ly`, `Lz` | Linear | Mean specific Lagrangian angular momentum $\langle [(\mathbf{q} - \bar{\mathbf{q}}) \times \mathbf{v}_{\rm 1LPT}]_d \rangle$ with exact periodic-unwrapped arithmetic centroid $\bar{\mathbf{q}}$ | $h^{-1}\,\mathrm{Mpc}\cdot\mathrm{km\,s^{-1}}$ at $z_{\rm start}$ |
 | `variance` | Quadratic | High-pass-filtered variance $\langle (\delta_{\rm HP} - \bar{\delta}_{\rm HP})^2 \rangle$ over flagged cells with Fermi filter $H(k) = (1 + \exp(-(k - k_{\rm cut}) / (0.1\,k_{\rm cut})))^{-1}$, $k_{\rm cut} = 2\pi / R_{\rm filter}$ | Dimensionless at $z_{\rm start}$ (or scaled by $[D_+(0)/D_+(z_{\rm start})]^2$ when `linear_z0 = yes`) |
 
 All `relative` targets (e.g., `1.2` = 120% of the unmodified value, or `1.0` = hold fixed) are redshift-independent.
@@ -67,7 +70,7 @@ Multiple modifications can reference the same named region `<name>`:
 
 ### Modification Entries (`mod[0]`, `mod[1]`, ...)
 
-Modifications are 0-indexed (`mod[0]`, `mod[1]`, ...) and enforced **simultaneously**:
+Modifications use non-negative integer indices (`mod[0]`, `mod[1]`, ..., including non-contiguous indices if an entry is commented out) and are enforced **simultaneously**. Unknown or misspelled keys in `[genetic]` raise a descriptive error:
 
 | Key | Required | Description |
 | :--- | :--- | :--- |
